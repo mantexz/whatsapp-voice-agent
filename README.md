@@ -8,6 +8,14 @@ Nothing about any specific business, town, country, or currency is hard-coded in
 
 ---
 
+## How It Works
+
+![voice-shop-agent system architecture](SYSTEM_ARCHITECTURE.png)
+
+*(Regenerate this diagram anytime with `python scripts/render_architecture.py`.)*
+
+---
+
 ## Stack & Architecture
 
 - **Transport:** Pipecat `WhatsAppClient` + `SmallWebRTCTransport` (direct to Meta WhatsApp Business Cloud API Calling — no LiveKit)
