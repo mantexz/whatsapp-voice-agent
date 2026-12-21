@@ -1,0 +1,28 @@
+name: Verify voice-shop-agent
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  offline-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install lightweight test dependencies
+        run: pip install pyyaml python-dotenv
+
+      - name: Compile bot.py and server.py
+        run: python -m py_compile bot.py server.py
+
+      - name: Run persona, order, and business tests
+        run: python test.py --persona --order --business

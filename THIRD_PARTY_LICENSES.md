@@ -33,7 +33,7 @@ Per [`OHF-Voice/piper1-gpl/docs/COMMERCIAL_USE.md`](https://github.com/OHF-Voice
 | `en_US-joe-medium` (Kasun) | `rdh` (Flemish male, CC0) | **CC0** | Commercial use **permitted**, no attribution required. |
 | `en_US-norman-medium` (Nimal) | Trained from scratch | **Public Domain** (LibriVox) | Commercial use **permitted**, no attribution required. |
 
-> **Why `lessac` and `ryan` are excluded:** Those Piper voices descend from datasets whose terms restrict commercial use. Always inspect the downloaded `models/piper/*.MODEL_CARD` before deploying a different voice.
+> **Why `lessac`, `ryan`, and `en_GB-alan-medium` are excluded:** `lessac` and `ryan` restrict commercial use. `en_GB-alan-medium` is fine-tuned from `lessac` and uses Mycroft Mimic 3 `apope` recordings (*"Copyright 2022 Mycroft AI, All Rights Reserved"*), so `en_US-norman-medium` is retained for Nimal instead. Always inspect `models/piper/*.MODEL_CARD` before deploying a different voice.
 
 ### Required Attribution Notice (for `en_GB-cori-medium`)
 

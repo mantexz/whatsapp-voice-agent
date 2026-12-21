@@ -44,6 +44,7 @@ services:
     volumes:
       - ./models:/app/models
       - ./personas:/app/personas
+      - ./knowledge:/app/knowledge
       - ./data:/app/data
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]

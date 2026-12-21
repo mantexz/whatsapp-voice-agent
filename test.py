@@ -1,13 +1,15 @@
 """Test suite and local browser call mode for voice-shop-agent.
 
 Usage:
-    python test.py                 # Run all tests (skips missing models/API keys clearly)
-    python test.py --persona       # Test persona loading, validation, prompt, switching
-    python test.py --orders        # Test order parsing and Python total/delivery math
-    python test.py --stt           # Test local Faster-Whisper base (CPU int8)
-    python test.py --tts           # Test local Piper TTS synthesis
-    python test.py --groq          # Test Groq openai/gpt-oss-20b API call
-    python test.py --browser       # Launch local WebRTC browser call test (no WhatsApp)
+    python test.py                             # Run all tests
+    python test.py --persona --order --business
+    python test.py --persona                   # Persona loading, validation, prompt, switch
+    python test.py --order                     # (or --orders) Deterministic order math
+    python test.py --business                  # Full business knowledge & all 12 tools
+    python test.py --stt                       # Local Faster-Whisper base (CPU int8)
+    python test.py --tts                       # Local Piper TTS synthesis
+    python test.py --groq                      # Groq openai/gpt-oss-20b API call
+    python test.py --browser                   # Local WebRTC browser call test
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ import sys
 import tempfile
 import time
 import wave
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -26,16 +29,29 @@ from dotenv import load_dotenv
 load_dotenv(override=False)
 
 from prompt import build_system_prompt
+from utils.business_tools import (
+    check_open_status,
+    check_stock,
+    evaluate_cancel_order,
+    get_delivery_info,
+    get_offer_info,
+    get_order_status,
+    get_product_detail,
+    record_complaint_sync,
+    record_refund_sync,
+)
 from utils.order_parser import calculate_order, parse_order
 from utils.personality_manager import (
     PERSONAS_DIR,
     PersonaValidationError,
     get_voice_model,
     list_personas,
+    load_business_knowledge,
     load_persona,
     switch_persona,
     validate_persona,
 )
+from utils.storage import append_jsonl_sync, read_jsonl_sync
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 MODELS_DIR = Path(os.getenv("MODELS_DIR", "models"))
@@ -57,16 +73,17 @@ def test_persona() -> str:
     expected = {"rani_friendly_female", "kasun_funny_male", "nimal_professional_male"}
     assert expected.issubset(set(available)), f"Missing personas: {expected - set(available)}"
 
-    # Load and validate every persona + active_persona.yaml
+    business = load_business_knowledge()
     loaded = {}
     for name in sorted(expected):
         p = load_persona(PERSONAS_DIR / f"{name}.yaml")
         assert get_voice_model(p), f"No voice model for {name}"
-        prompt_text = build_system_prompt(p)
+        prompt_text = build_system_prompt(p, business)
         assert p["name"] in prompt_text
         assert p["business_name"] in prompt_text
         assert p["scripts"]["greeting"].format(name=p["name"], business_name=p["business_name"]) in prompt_text
         assert p["delivery"]["free_area"] in prompt_text
+        assert "Business Knowledge" in prompt_text
         loaded[name] = p
 
     active = load_persona()
@@ -74,12 +91,12 @@ def test_persona() -> str:
         f"Expected active_persona.yaml to start as Rani, got {active['persona_id']}"
     )
 
-    # Confirm voice models match spec
+    # Confirm commercial-safe voice models (no lessac/ryan bases)
     assert get_voice_model(loaded["rani_friendly_female"]) == "en_GB-cori-medium"
     assert get_voice_model(loaded["kasun_funny_male"]) == "en_US-joe-medium"
     assert get_voice_model(loaded["nimal_professional_male"]) == "en_US-norman-medium"
 
-    # Confirm missing required field fails loudly with clear message
+    # Confirm missing required field fails loudly
     broken = dict(loaded["rani_friendly_female"])
     broken.pop("currency")
     try:
@@ -102,7 +119,7 @@ def test_persona() -> str:
         assert switched["persona_id"] == "kasun_funny_male"
         assert get_voice_model(switched) == "en_US-joe-medium"
 
-    _print_result("persona", "PASS", f"Validated {len(loaded)} personas + active copy + prompt + switch")
+    _print_result("persona", "PASS", f"Validated {len(loaded)} personas + active copy + business prompt + switch")
     return "PASS"
 
 
@@ -115,35 +132,31 @@ def test_orders() -> str:
     menu = persona["menu"]
     delivery = persona["delivery"]
 
-    # Free-text parse with number words and aliases
     parsed = parse_order("I want two chicken fried rice, one kothu, and a coke please", menu)
     assert parsed["total"] == (2 * 1850) + 1650 + 450, f"Unexpected parsed total: {parsed}"
     assert len(parsed["items"]) == 3
 
-    # Structured order tool math (within town = free delivery)
     in_town = calculate_order(
         [{"name": "Chicken Burger", "qty": 2, "price": 1}, {"name": "cfr", "qty": 1}],
         menu,
         delivery,
-        delivery_area="within town",
+        delivery_area=delivery["free_area"],
     )
     assert in_town["subtotal"] == (2 * 950) + 1850, "Must ignore any LLM-supplied fake price!"
     assert in_town["delivery_fee"] == 0
     assert in_town["total"] == 3750
 
-    # Outside town = +300 LKR delivery
     out_town = calculate_order(
         [{"name": "Egg Fried Rice", "qty": 2}],
         menu,
         delivery,
-        delivery_area="outside town",
+        delivery_area=delivery["extra_area"],
     )
     assert out_town["subtotal"] == 2500
     assert out_town["delivery_fee"] == 300
     assert out_town["total"] == 2800
 
-    # Unknown item must be rejected and never invented
-    unknown = calculate_order([{"name": "Sushi Platter", "qty": 1}], menu, delivery, "within town")
+    unknown = calculate_order([{"name": "Sushi Platter", "qty": 1}], menu, delivery, delivery["free_area"])
     assert unknown["items"] == []
     assert unknown["unknown_items"] == ["Sushi Platter"]
     assert unknown["total"] == 0
@@ -153,7 +166,143 @@ def test_orders() -> str:
 
 
 # ---------------------------------------------------------------------------
-# 3. Local Piper TTS test
+# 3. Business knowledge & all customer-problem tools (NO hallucination)
+# ---------------------------------------------------------------------------
+
+def test_business() -> str:
+    persona = load_persona()
+    business = load_business_knowledge()
+    prompt_text = build_system_prompt(persona, business)
+
+    # Prompt embeds single-source-of-truth sections and privacy/fallback rules
+    assert business["shop"]["address"] in prompt_text
+    assert business["offers"]["current_offer"] in prompt_text
+    assert "NEVER repeat a caller's full phone number" in prompt_text
+    assert "Sorry, eka shop eken ahala kiyannam" in prompt_text
+
+    # Product detail from catalog_detailed
+    kottu = get_product_detail("Chicken Kottu", business)
+    assert kottu["found"] is True
+    assert "roti" in kottu["details"].lower()
+    assert kottu["spicy_level"] == "medium"
+    assert "gluten" in kottu["allergens"].lower()
+    assert kottu["prep_time"] == "15 mins"
+
+    # Unknown product must NEVER be invented; triggers callback flag
+    mystery = get_product_detail("Dragon Sushi", business)
+    assert mystery["found"] is False and mystery["needs_callback"] is True
+
+    # Stock check (in stock & simulated out_of_stock with alternatives)
+    assert check_stock("Chicken Burger", business)["in_stock"] is True
+    modified_biz = {
+        **business,
+        "catalog_detailed": [
+            {**item, "out_of_stock": True} if item["name"] == "Chicken Burger" else item
+            for item in business["catalog_detailed"]
+        ],
+    }
+    oos = check_stock("Chicken Burger", modified_biz)
+    assert oos["in_stock"] is False and len(oos["alternatives"]) >= 1
+
+    # Opening hours check (open midday, closed late night, closed Friday prayer break)
+    open_dt = datetime(2026, 12, 22, 11, 0, tzinfo=timezone(timedelta(hours=5, minutes=30)))
+    late_dt = datetime(2026, 12, 22, 23, 0, tzinfo=timezone(timedelta(hours=5, minutes=30)))
+    fri_break_dt = datetime(2026, 12, 25, 13, 0, tzinfo=timezone(timedelta(hours=5, minutes=30)))
+    assert check_open_status(business, now=open_dt)["open"] is True
+    assert check_open_status(business, now=late_dt)["open"] is False
+    assert check_open_status(business, now=fri_break_dt)["open"] is False
+
+    # Delivery info
+    assert get_delivery_info("Ingiriya", business)["fee"] == 0
+    assert get_delivery_info("Horana", business)["fee"] == 300
+    assert get_delivery_info("Colombo", business)["delivers"] is False
+
+    # Offers
+    assert "Coca Cola FREE" in get_offer_info(business)["current_offer"]
+
+    # Order status, cancel 5-min rule, complaint, refund inside isolated temp DATA_DIR
+    old_data_dir = os.environ.get("DATA_DIR")
+    with tempfile.TemporaryDirectory() as tmp:
+        os.environ["DATA_DIR"] = tmp
+        try:
+            recent = append_jsonl_sync(
+                "orders.jsonl",
+                {
+                    "order_id": "ORD-NEW001",
+                    "status": "preparing",
+                    "caller_number": "+94771234567",
+                    "name": "Amal",
+                    "address": "12 Lake Rd",
+                    "items": [{"name": "Chicken Kottu", "qty": 1, "price": 1650}],
+                    "delivery_fee": 0,
+                    "total": 1650,
+                    "currency": "LKR",
+                },
+            )
+            old_ts = (datetime.now(timezone.utc) - timedelta(minutes=12)).isoformat()
+            append_jsonl_sync(
+                "orders.jsonl",
+                {
+                    "order_id": "ORD-OLD002",
+                    "status": "preparing",
+                    "timestamp": old_ts,
+                    "caller_number": "+94779876543",
+                    "name": "Saman",
+                    "items": [{"name": "Chicken Fried Rice", "qty": 1, "price": 1850}],
+                    "delivery_fee": 300,
+                    "total": 2150,
+                    "currency": "LKR",
+                },
+            )
+
+            # Status lookup masks phone to last 4 digits only
+            st = get_order_status("4567", business)
+            assert st["found"] is True
+            assert st["order_id"] == recent["order_id"]
+            assert st["phone_last4"] == "***4567"
+            assert "address" not in st
+
+            # Cancel policy: within 5 mins allowed, after 5 mins blocked + callback
+            assert evaluate_cancel_order("ORD-NEW001", business)["cancelled"] is True
+            late_cancel = evaluate_cancel_order("ORD-OLD002", business)
+            assert late_cancel["cancelled"] is False and late_cancel["needs_callback"] is True
+
+            # Complaint & refund logs
+            comp = record_complaint_sync(
+                customer_name="Amal",
+                phone="+94771234567",
+                issue="Order arrived cold",
+                order_id="ORD-NEW001",
+                business=business,
+            )
+            assert comp["logged"] is True and comp["phone_last4"] == "***4567"
+            assert "replace OR refund" in comp["policy"]
+            assert len(read_jsonl_sync("complaints.jsonl")) == 1
+
+            ref = record_refund_sync(
+                order_id="ORD-NEW001",
+                reason="Missing drink",
+                caller_number="+94771234567",
+                business=business,
+            )
+            assert ref["logged"] is True and "24 hours" in ref["refund_policy"]
+            assert len(read_jsonl_sync("refunds.jsonl")) == 1
+        finally:
+            if old_data_dir is None:
+                os.environ.pop("DATA_DIR", None)
+            else:
+                os.environ["DATA_DIR"] = old_data_dir
+
+    _print_result(
+        "business",
+        "PASS",
+        "catalog detail, unknown fallback, stock, hours, delivery, offers, status, cancel 5m, complaint, refund OK",
+    )
+    return "PASS"
+
+
+# ---------------------------------------------------------------------------
+# 4. Local Piper TTS test
 # ---------------------------------------------------------------------------
 
 def _synthesize_sample_wav(out_path: Path) -> tuple[bool, str]:
@@ -181,14 +330,12 @@ def _synthesize_sample_wav(out_path: Path) -> tuple[bool, str]:
     with wave.open(str(out_path), "wb") as wf:
         voice.synthesize_wav(greeting, wf, syn_config=syn_config)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    size_bytes = out_path.stat().st_size
-    return True, f"voice={voice_id}, {elapsed_ms:.0f} ms, {size_bytes} bytes"
+    return True, f"voice={voice_id}, {elapsed_ms:.0f} ms, {out_path.stat().st_size} bytes"
 
 
 def test_tts() -> str:
     with tempfile.TemporaryDirectory() as tmp:
-        wav_path = Path(tmp) / "tts_test.wav"
-        ok, detail = _synthesize_sample_wav(wav_path)
+        ok, detail = _synthesize_sample_wav(Path(tmp) / "tts_test.wav")
         if not ok:
             _print_result("tts", "SKIP", detail)
             return "SKIP"
@@ -197,7 +344,7 @@ def test_tts() -> str:
 
 
 # ---------------------------------------------------------------------------
-# 4. Local Faster-Whisper STT test
+# 5. Local Faster-Whisper STT test
 # ---------------------------------------------------------------------------
 
 def test_stt() -> str:
@@ -230,7 +377,7 @@ def test_stt() -> str:
 
 
 # ---------------------------------------------------------------------------
-# 5. Groq openai/gpt-oss-20b LLM test
+# 6. Groq openai/gpt-oss-20b LLM test
 # ---------------------------------------------------------------------------
 
 def test_groq() -> str:
@@ -246,7 +393,8 @@ def test_groq() -> str:
         return "SKIP"
 
     persona = load_persona()
-    system_prompt = build_system_prompt(persona)
+    business = load_business_knowledge()
+    system_prompt = build_system_prompt(persona, business)
     model_name = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b").strip() or "openai/gpt-oss-20b"
 
     client = Groq(api_key=api_key, timeout=15.0)
@@ -255,12 +403,12 @@ def test_groq() -> str:
         model=model_name,
         messages=[
             {"role": "system", "content": system_prompt},
-            {"role": "user", "content": "Hi, do you have Chicken Fried Rice?"},
+            {"role": "user", "content": "Hi, what is in Chicken Kottu?"},
         ],
         temperature=0.2,
         reasoning_effort="low",
-        include_reasoning=False,
         max_completion_tokens=300,
+        extra_body={"include_reasoning": False},
     )
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     reply = (resp.choices[0].message.content or "").strip()
@@ -270,7 +418,7 @@ def test_groq() -> str:
 
 
 # ---------------------------------------------------------------------------
-# 6. Local browser WebRTC call mode (no WhatsApp account required)
+# 7. Local browser WebRTC call mode (no WhatsApp account required)
 # ---------------------------------------------------------------------------
 
 def run_browser_mode(host: str = "127.0.0.1", port: int = 8000) -> None:
@@ -285,7 +433,8 @@ def run_browser_mode(host: str = "127.0.0.1", port: int = 8000) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Test voice-shop-agent components.")
     parser.add_argument("--persona", action="store_true")
-    parser.add_argument("--orders", action="store_true")
+    parser.add_argument("--order", "--orders", dest="orders", action="store_true")
+    parser.add_argument("--business", action="store_true")
     parser.add_argument("--stt", action="store_true")
     parser.add_argument("--tts", action="store_true")
     parser.add_argument("--groq", action="store_true")
@@ -298,12 +447,14 @@ def main() -> int:
         run_browser_mode(host=args.host, port=args.port)
         return 0
 
-    selected = any([args.persona, args.orders, args.stt, args.tts, args.groq])
+    selected = any([args.persona, args.orders, args.business, args.stt, args.tts, args.groq])
     tests = []
     if not selected or args.persona:
         tests.append(("persona", test_persona))
     if not selected or args.orders:
         tests.append(("orders", test_orders))
+    if not selected or args.business:
+        tests.append(("business", test_business))
     if not selected or args.tts:
         tests.append(("tts", test_tts))
     if not selected or args.stt:

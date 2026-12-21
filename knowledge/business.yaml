@@ -1,0 +1,143 @@
+# ==============================================================================
+# Single Source of Truth — Business Knowledge Base (GENERIC, ANY SHOP)
+# ==============================================================================
+# Replace the demo values below with ANY business (food shop, pharmacy, grocery,
+# salon, hardware, bakery, clothing, mobile shop, etc.). No Python changes needed.
+# The agent ONLY answers from this file + personas/active_persona.yaml.
+# Anything missing here triggers a callback request — NEVER invented.
+# ==============================================================================
+
+shop:
+  name: "Mendis Chicken Shop"
+  owner_name: "Chehan Mendiya"
+  phone: "+94 77 XXX XXXX"
+  whatsapp: "+94 77 XXX XXXX"
+  address: "Main Road, Ingiriya"
+  google_map_link: "https://maps.google.com/..."
+  timezone: "Asia/Colombo"
+  opening_hours:
+    monday_sunday: "10:00 AM - 10:00 PM"
+    friday_prayer_break: "12:30 PM - 1:30 PM Closed"
+    holidays: "Closed on Poya Day"
+  delivery_hours: "10:30 AM - 9:30 PM"
+  service_hours: "10:00 AM - 10:00 PM"
+  pickup_available: true
+  dine_in_available: false
+  parking: "Bike parking available in front"
+
+# Generic catalog schema works for ANY business type:
+# - Food: details = ingredients, variant_or_spicy = spicy level, safety_or_allergens = allergens,
+#   duration_or_prep_time = prep time, size_or_portion = portion
+# - Pharmacy: details = dosage/use, variant_or_spicy = strength/form, safety_or_allergens = warnings
+# - Salon: details = what service includes, duration_or_prep_time = service duration
+# - Grocery/Hardware: details = weight/brand/specs
+catalog_detailed:
+  - name: "Chicken Fried Rice"
+    price: 1850
+    aliases: ["chicken rice", "fried rice chicken", "cfr"]
+    details: "Chicken, rice, egg, carrot, leeks, soy sauce"
+    spicy_level: "medium"
+    allergens: "egg, soy"
+    prep_time: "10 mins"
+    portion: "1 person, large"
+    available: true
+    out_of_stock: false
+    customizable: ["no onion", "extra spicy", "less spicy", "no egg", "extra chicken +Rs.400"]
+
+  - name: "Chicken Kottu"
+    price: 1650
+    aliases: ["kottu", "chicken kottu roti", "kothu"]
+    details: "Chicken, chopped roti, egg, onion, leeks, carrot"
+    spicy_level: "medium"
+    allergens: "egg, gluten"
+    prep_time: "15 mins"
+    portion: "1 person, large"
+    available: true
+    out_of_stock: false
+    customizable: ["no onion", "extra spicy", "less spicy", "cheese +Rs.300"]
+
+  - name: "Egg Fried Rice"
+    price: 1250
+    aliases: ["egg rice", "fried rice egg", "efr"]
+    details: "Basmati rice, egg, carrot, leeks, soy sauce"
+    spicy_level: "mild"
+    allergens: "egg, soy"
+    prep_time: "10 mins"
+    portion: "1 person, large"
+    available: true
+    out_of_stock: false
+    customizable: ["no onion", "extra spicy", "less spicy"]
+
+  - name: "Chicken Burger"
+    price: 950
+    aliases: ["burger", "chicken sandwich"]
+    details: "Chicken patty, bun, lettuce, mayo, cheese"
+    spicy_level: "low"
+    allergens: "gluten, egg, dairy"
+    prep_time: "8 mins"
+    portion: "1 regular burger"
+    available: true
+    out_of_stock: false
+    customizable: ["no mayo", "no cheese", "extra spicy"]
+
+  - name: "Coca Cola"
+    price: 450
+    aliases: ["coke", "cola", "coca-cola"]
+    details: "Chilled carbonated soft drink"
+    spicy_level: "none"
+    allergens: "none"
+    prep_time: "ready immediately"
+    portion: "500ml bottle"
+    available: true
+    out_of_stock: false
+    customizable: []
+
+delivery_or_service:
+  free_area: "Ingiriya town - Free, 30 mins"
+  extra_area: "Outside Ingiriya - Rs.300 extra, 45-60 mins"
+  extra_fee: 300
+  areas_we_deliver: ["Ingiriya", "Horana", "Padukka", "Kaluaggala"]
+  areas_we_dont_deliver: ["Colombo", "Panadura"]
+  min_order_for_delivery: 1000
+  delivery_time_minutes:
+    free_area: 30
+    extra_area: "45-60"
+
+payments:
+  methods: ["Cash on Delivery", "Bank Transfer", "KOKO / MintPay"]
+  cod_available: true
+  card_on_delivery: false
+  bank_details: "Ask shop for bank details"
+  advance_payment_needed: false
+
+offers:
+  current_offer: "Buy 2 Chicken Fried Rice, get 1 Coca Cola FREE - Valid today only"
+  promo_codes: []
+  loyalty: "No loyalty card yet"
+
+policies:
+  complaint: "If food is wrong / missing / cold / late, we replace OR refund. Customer must call within 1 hour."
+  refund: "Refund via cash or bank transfer within 24 hours. No refund after 1 hour if food is eaten."
+  cancel: "Can cancel FREE within 5 mins of ordering. After cooking starts, cannot cancel."
+  cancel_window_minutes: 5
+  order_change: "Can change order within 5 mins. After that, call shop."
+  order_change_window_minutes: 5
+  late_delivery: "If late more than 60 mins, delivery FREE + Rs.200 discount next order"
+  hygiene: "We use fresh chicken daily, no MSG, kitchen cleaned daily"
+  allergens_policy: "Tell us allergy before ordering. We try but kitchen has egg, gluten, soy."
+
+faq:
+  - q: "Shop open da?"
+    a: "Open 10 AM to 10 PM every day, except Poya Day closed. Friday break 12:30 PM to 1:30 PM."
+  - q: "Delivery kiyan welawata enawada?"
+    a: "Ingiriya town 30 mins, outside 45-60 mins."
+  - q: "Cash da card da?"
+    a: "Cash on delivery puluwan, bank transfer puluwan, KOKO / MintPay puluwan."
+  - q: "Kottu eka spicy da?"
+    a: "Medium spicy. Less spicy kiyala order karanna puluwan."
+  - q: "Vegetarian thiyenawada?"
+    a: "Egg Fried Rice vegetarian wage, but kitchen has chicken. Pure veg na."
+  - q: "Halal da?"
+    a: "Ow, 100% Halal chicken."
+  - q: "Parking thiyenawada?"
+    a: "Ow, bike parking issaraha thiyenawa."

@@ -17,8 +17,41 @@ Nothing about any specific business, town, country, or currency is hard-coded in
 - **TTS:** Piper local (`piper-tts` / `OHF-Voice/piper1-gpl`), CPU ONNX
 - **Pipeline:** `transport.input() -> STT -> user context aggregator -> LLM -> TTS -> transport.output() -> assistant context aggregator` (interruptions enabled)
 - **Target latency (end of speech to first audio):** `1.2 – 1.9 s` (every turn logs STT, LLM, TTS, and end-to-end timings)
-- **Startup preloading:** Persona, Whisper weights, and Piper voice load **once at startup**, never per call or per turn.
+- **Startup preloading:** Persona, business knowledge (`knowledge/business.yaml`), Whisper weights, and Piper voice load **once at startup**, never per call or per turn.
 - **Concurrency:** `MAX_CONCURRENT_CALLS=1` by default; extra calls are rejected via the WhatsApp Calling API before answering.
+- **Why not `pipecat-ai[all]` or `en_GB-alan-medium`:** `pipecat-ai[all]` pulls in LiveKit and heavy unused extras, so [requirements.txt](requirements.txt) pins `pipecat-ai[webrtc,silero,whisper,groq,piper]==1.17.0`. `en_GB-alan-medium` is excluded because its `MODEL_CARD` names `lessac` as its base and its dataset reserves all rights (Mycroft AI); Nimal uses commercial-safe Public Domain `en_US-norman-medium` instead.
+
+---
+
+## What Agent Can Handle
+
+Every question is answered strictly from **`knowledge/business.yaml`** + **`personas/active_persona.yaml`**. Anything missing triggers a callback request — the agent never invents prices, ingredients, hours, fees, offers, or policies.
+
+| Customer Says | Agent Action / Tool |
+| --- | --- |
+| Order request ("Order ekak danna") | `update_order(items)` (deterministic Python math), read back items + total, ask name & address, save via `confirm_order` only after caller says yes |
+| Product/service details ("Kottu eke monada?" / dosage / haircut details) | `get_product_detail(product_name)` — reads `catalog_detailed` strictly |
+| Spicy / allergens / availability / stock | `get_product_detail` + `check_stock(item_name)` (suggests alternatives if out of stock) |
+| Customization / allergy note ("No onion, extra spicy") | `save_order_note(order_id, note)` |
+| Order status / ETA ("Mage order eka koheda?") | `get_order_status(phone_or_name)` — privacy-safe (last 4 digits only) |
+| Cancel / Change order | `cancel_order(order_id)` / `update_order(order_id, changes)` — enforces 5-minute policy window |
+| Wrong / missing / cold / late delivery / complaint | Apologise, explain policy, `log_complaint` (`data/complaints.jsonl`), log callback, notify owner if configured |
+| Refund request | Explain `policies.refund`, `request_refund` (`data/refunds.jsonl`), notify owner |
+| Open hours / location | `check_open_status()` + `shop.address` / `opening_hours` |
+| Delivery / service area & fee | `get_delivery_info(area)` |
+| Payment methods | Answers from `payments` section |
+| Offers / promos / loyalty | `get_offer_info()` |
+| FAQ (halal, vegetarian, parking, etc.) | Answers strictly from `faq` section |
+| Ask for a human | `request_human_callback(reason)` (`data/callbacks.jsonl`) — owner calls back in 10 minutes |
+| Anything not in YAML | Says *"Sorry, eka shop eken ahala kiyannam, owner will call you"* and logs callback |
+| Privacy | Never repeats full phone number or full address (last 4 digits only); never shares another customer's data |
+
+### Switch to a Completely New Shop (No Code Changes)
+
+To reuse `voice-shop-agent` for a **Pharmacy, Salon, Grocery, Hardware, Bakery, or Clothing Shop**:
+1. Edit [personas/active_persona.yaml](personas/active_persona.yaml) (business name, type, location, currency, menu/services, delivery fee, agent name/tone/voice).
+2. Edit [knowledge/business.yaml](knowledge/business.yaml) (`shop`, `catalog_detailed`, `delivery_or_service`, `payments`, `offers`, `policies`, `faq`).
+3. Restart the server (`python server.py` or `docker compose restart voice-agent`).
 
 ---
 

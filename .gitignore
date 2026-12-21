@@ -3,10 +3,12 @@
 .env.*
 !.env.example
 
-# Runtime data (orders, callback requests, logs)
+# Runtime data (orders, complaints, refunds, callback requests, logs)
 data/
+data/*.jsonl
 *.jsonl
 *.log
+*.wav
 
 # Downloaded ML & voice models (do NOT commit!)
 models/

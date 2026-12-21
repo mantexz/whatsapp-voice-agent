@@ -1,7 +1,7 @@
-"""Load, validate, list, and switch YAML business personas.
+"""Load, validate, list, and switch YAML business personas & knowledge base.
 
 No business name, agent name, gender, menu, price, or greeting is hard-coded here.
-Everything comes strictly from the active YAML persona file.
+Everything comes strictly from the active persona YAML and knowledge/business.yaml.
 """
 
 from __future__ import annotations
@@ -14,14 +14,35 @@ from typing import Any
 
 import yaml
 
+from prompt import build_system_prompt  # re-exported for callers importing from here
+
 logger = logging.getLogger(__name__)
+
+__all__ = [
+    "PERSONAS_DIR",
+    "KNOWLEDGE_DIR",
+    "DEFAULT_ACTIVE_PERSONA",
+    "DEFAULT_BUSINESS_KNOWLEDGE",
+    "PersonaValidationError",
+    "KnowledgeValidationError",
+    "validate_persona",
+    "load_persona",
+    "load_business_knowledge",
+    "build_system_prompt",
+    "get_voice_model",
+    "format_script",
+    "list_personas",
+    "switch_persona",
+]
 
 # Project root works identically on local machines and inside Docker (/app).
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 PERSONAS_DIR = PROJECT_ROOT / "personas"
+KNOWLEDGE_DIR = PROJECT_ROOT / "knowledge"
 DEFAULT_ACTIVE_PERSONA = PERSONAS_DIR / "active_persona.yaml"
+DEFAULT_BUSINESS_KNOWLEDGE = KNOWLEDGE_DIR / "business.yaml"
 
-# Required top-level fields and required nested sub-fields.
+# Required top-level fields and required nested sub-fields for personas.
 REQUIRED_TOP_LEVEL: tuple[str, ...] = (
     "persona_id",
     "name",
@@ -64,13 +85,27 @@ REQUIRED_SECTIONS: dict[str, tuple[str, ...]] = {
     "delivery": ("free_area", "extra_area", "extra_fee", "free_area_minutes"),
 }
 
+# Required top-level sections in knowledge/business.yaml (generic for any shop).
+REQUIRED_BUSINESS_SECTIONS: tuple[str, ...] = (
+    "shop",
+    "catalog_detailed",
+    "delivery_or_service",
+    "payments",
+    "offers",
+    "policies",
+    "faq",
+)
+
 
 class PersonaValidationError(ValueError):
     """Raised when a persona YAML file is missing required fields or invalid."""
 
 
+class KnowledgeValidationError(ValueError):
+    """Raised when knowledge/business.yaml is missing required sections or invalid."""
+
+
 def _is_missing(value: Any) -> bool:
-    """Return True if a config value is None or an empty string."""
     if value is None:
         return True
     if isinstance(value, str) and not value.strip():
@@ -78,20 +113,16 @@ def _is_missing(value: Any) -> bool:
     return False
 
 
-def _resolve_persona_path(path: str | Path | None) -> Path:
-    """Resolve a persona path relative to project root when not absolute."""
-    raw = path if path is not None else os.getenv("ACTIVE_PERSONA", "")
-    candidate = Path(raw) if str(raw).strip() else DEFAULT_ACTIVE_PERSONA
+def _resolve_path(path: str | Path | None, env_var: str, default: Path) -> Path:
+    raw = path if path is not None else os.getenv(env_var, "")
+    candidate = Path(raw) if str(raw).strip() else default
     if not candidate.is_absolute():
         candidate = PROJECT_ROOT / candidate
     return candidate
 
 
 def validate_persona(data: Any, source: Path | str = "<persona>") -> dict[str, Any]:
-    """Validate that a parsed persona dict contains every required field.
-
-    Raises PersonaValidationError with a clear message if anything is missing.
-    """
+    """Validate that a parsed persona dict contains every required field."""
     if not isinstance(data, dict):
         raise PersonaValidationError(
             f"Persona file '{source}' must contain a YAML mapping (dictionary) at the top level."
@@ -123,8 +154,7 @@ def validate_persona(data: Any, source: Path | str = "<persona>") -> dict[str, A
         speed = voice.get("speed")
         if speed is not None:
             try:
-                speed_val = float(speed)
-                if speed_val <= 0:
+                if float(speed) <= 0:
                     errors.append("Field 'voice.speed' must be greater than 0.")
             except (TypeError, ValueError):
                 errors.append(f"Field 'voice.speed' must be a number, got {speed!r}.")
@@ -197,13 +227,43 @@ def validate_persona(data: Any, source: Path | str = "<persona>") -> dict[str, A
     return data
 
 
-def load_persona(path: str | Path | None = None) -> dict[str, Any]:
-    """Load and validate a persona YAML file.
+def validate_business_knowledge(data: Any, source: Path | str = "<business>") -> dict[str, Any]:
+    """Validate that knowledge/business.yaml contains all required generic sections."""
+    if not isinstance(data, dict):
+        raise KnowledgeValidationError(
+            f"Business knowledge file '{source}' must contain a YAML mapping."
+        )
 
-    Uses `path` if given, otherwise the `ACTIVE_PERSONA` env var,
-    defaulting to `personas/active_persona.yaml`.
-    """
-    persona_path = _resolve_persona_path(path)
+    errors: list[str] = []
+    for section in REQUIRED_BUSINESS_SECTIONS:
+        if section not in data or data.get(section) is None:
+            errors.append(f"Missing required section: '{section}'")
+
+    catalog = data.get("catalog_detailed")
+    if catalog is not None:
+        if not isinstance(catalog, list) or len(catalog) == 0:
+            errors.append("Section 'catalog_detailed' must be a non-empty list.")
+        else:
+            for idx, item in enumerate(catalog):
+                if not isinstance(item, dict) or _is_missing(item.get("name")):
+                    errors.append(f"catalog_detailed[{idx}] must include 'name'.")
+                elif "price" not in item or item.get("price") is None:
+                    errors.append(f"catalog_detailed[{idx}] must include 'price'.")
+
+    faq = data.get("faq")
+    if faq is not None and not isinstance(faq, list):
+        errors.append("Section 'faq' must be a list of {q, a} entries.")
+
+    if errors:
+        joined = "\n  - ".join(errors)
+        raise KnowledgeValidationError(f"Invalid business knowledge in '{source}':\n  - {joined}")
+
+    return data
+
+
+def load_persona(path: str | Path | None = None) -> dict[str, Any]:
+    """Load and validate a persona YAML file."""
+    persona_path = _resolve_path(path, "ACTIVE_PERSONA", DEFAULT_ACTIVE_PERSONA)
     if not persona_path.exists():
         raise FileNotFoundError(
             f"Persona file not found: '{persona_path}'. "
@@ -214,6 +274,21 @@ def load_persona(path: str | Path | None = None) -> dict[str, Any]:
         data = yaml.safe_load(f)
 
     return validate_persona(data, source=persona_path)
+
+
+def load_business_knowledge(path: str | Path | None = None) -> dict[str, Any]:
+    """Load and validate the single-source-of-truth business knowledge YAML."""
+    kb_path = _resolve_path(path, "BUSINESS_KNOWLEDGE", DEFAULT_BUSINESS_KNOWLEDGE)
+    if not kb_path.exists():
+        raise FileNotFoundError(
+            f"Business knowledge file not found: '{kb_path}'. "
+            "Ensure knowledge/business.yaml exists or set BUSINESS_KNOWLEDGE."
+        )
+
+    with kb_path.open("r", encoding="utf-8") as f:
+        data = yaml.safe_load(f)
+
+    return validate_business_knowledge(data, source=kb_path)
 
 
 def get_voice_model(persona: dict[str, Any]) -> str:
@@ -248,11 +323,7 @@ def list_personas(personas_dir: Path = PERSONAS_DIR) -> list[str]:
 
 
 def switch_persona(name: str, personas_dir: Path = PERSONAS_DIR) -> Path:
-    """Copy `personas/{name}.yaml` over `personas/active_persona.yaml`.
-
-    Accepts either a filename stem (e.g. 'kasun_funny_male') or a matching
-    short name/filename (with or without '.yaml'). Validates before overwriting.
-    """
+    """Copy `personas/{name}.yaml` over `personas/active_persona.yaml`."""
     cleaned = name.strip()
     if cleaned.endswith(".yaml"):
         cleaned = cleaned[:-5]
@@ -264,10 +335,14 @@ def switch_persona(name: str, personas_dir: Path = PERSONAS_DIR) -> Path:
             f"Persona '{name}' not found at '{source}'. Available personas: {available}"
         )
 
-    # Validate before touching active_persona.yaml so a broken file never replaces it.
     load_persona(source)
 
     target = personas_dir / "active_persona.yaml"
     shutil.copyfile(source, target)
-    logger.info("Switched active persona to '%s' (%s -> %s). Restart to apply.", cleaned, source, target)
+    logger.info(
+        "Switched active persona to '%s' (%s -> %s). Restart to apply.",
+        cleaned,
+        source,
+        target,
+    )
     return target

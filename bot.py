@@ -66,13 +66,32 @@ from pipecat.turns.user_start import VADUserTurnStartStrategy
 from pipecat.turns.user_turn_strategies import UserTurnStrategies
 
 from prompt import build_system_prompt
+from utils.business_tools import (
+    can_modify_order,
+    check_open_status,
+    check_stock,
+    evaluate_cancel_order,
+    get_delivery_info,
+    get_offer_info,
+    get_order_status,
+    get_product_detail,
+)
 from utils.order_parser import calculate_order
-from utils.personality_manager import format_script, get_voice_model, load_persona
+from utils.personality_manager import (
+    format_script,
+    get_voice_model,
+    load_business_knowledge,
+    load_persona,
+)
 from utils.storage import (
     mask_phone,
+    notify_owner_text,
     notify_owner_whatsapp,
     save_callback_request,
+    save_complaint,
     save_order,
+    save_refund,
+    update_order_record,
 )
 
 logger = logging.getLogger(__name__)
@@ -100,6 +119,7 @@ class AppResources:
     """Heavy assets loaded ONCE at process startup, never per turn or per call."""
 
     persona: dict[str, Any]
+    business: dict[str, Any]
     system_prompt: str
     voice_model_id: str
     whisper_model: Any  # faster_whisper.WhisperModel
@@ -109,13 +129,18 @@ class AppResources:
     models_loaded: bool = True
 
     @classmethod
-    def load(cls, persona_path: str | Path | None = None) -> "AppResources":
-        """Load persona, Faster-Whisper base, and Piper voice once at startup."""
+    def load(
+        cls,
+        persona_path: str | Path | None = None,
+        business_path: str | Path | None = None,
+    ) -> "AppResources":
+        """Load persona, business knowledge, Faster-Whisper base, and Piper once."""
         t0 = time.perf_counter()
 
-        # 1. Persona
+        # 1. Persona + single-source-of-truth business knowledge
         persona = load_persona(persona_path)
-        system_prompt = build_system_prompt(persona)
+        business = load_business_knowledge(business_path)
+        system_prompt = build_system_prompt(persona, business)
         voice_model_id = get_voice_model(persona)
         stt_language = str(persona["language"]["stt_code"]).strip() or "en"
         voice_speed = float(persona["voice"]["speed"])
@@ -167,6 +192,7 @@ class AppResources:
         )
         return cls(
             persona=persona,
+            business=business,
             system_prompt=system_prompt,
             voice_model_id=voice_model_id,
             whisper_model=whisper_model,
@@ -387,7 +413,8 @@ class ShopGroqLLMService(GroqLLMService):
             temperature=0.2,
             max_completion_tokens=300,
             reasoning_effort="low",
-            extra={"include_reasoning": False},
+            # groq==1.7.0 accepts non-typed API params safely inside extra_body.
+            extra={"extra_body": {"include_reasoning": False}},
         )
         super().__init__(api_key=api_key, settings=settings, **kwargs)
 
@@ -475,42 +502,42 @@ class OrderState:
     delivery_area: str = ""
     delivery_fee: int | float = 0
     total: int | float = 0
+    notes: list[str] = field(default_factory=list)
+    last_order_id: str = ""
     confirmed: bool = False
 
 
 def _build_tool_definitions() -> list[dict[str, Any]]:
-    """OpenAI-compatible JSON schemas for Groq function calling."""
+    """OpenAI-compatible JSON schemas for all 12+ local CPU business & order tools."""
     return [
         {
             "type": "function",
             "function": {
                 "name": "update_order",
                 "description": (
-                    "Validate requested menu items against the menu and calculate "
-                    "the authoritative subtotal, delivery fee, and total. Call whenever "
-                    "the customer adds, changes, or removes items."
+                    "Update the active call order cart using `items` (Python calculates authoritative "
+                    "prices, delivery fee, and total), OR update an existing saved order using "
+                    "`order_id` and `changes` (enforces the policy modify window)."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "items": {
                             "type": "array",
-                            "description": "Full current list of items the customer wants.",
+                            "description": "Full current list of items for the active cart.",
                             "items": {
                                 "type": "object",
                                 "properties": {
-                                    "name": {"type": "string", "description": "Menu item name"},
+                                    "name": {"type": "string", "description": "Catalog item name"},
                                     "qty": {"type": "integer", "minimum": 1, "description": "Quantity"},
                                 },
                                 "required": ["name", "qty"],
                             },
                         },
-                        "delivery_area": {
-                            "type": "string",
-                            "description": "Optional delivery area (e.g. 'within town' or 'outside town').",
-                        },
+                        "delivery_area": {"type": "string", "description": "Optional delivery/service area."},
+                        "order_id": {"type": "string", "description": "Existing order ID to modify."},
+                        "changes": {"type": "string", "description": "Requested change/customization note."},
                     },
-                    "required": ["items"],
                 },
             },
         },
@@ -519,22 +546,16 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
             "function": {
                 "name": "confirm_order",
                 "description": (
-                    "Save the confirmed order. Call ONLY after you have read back the items, "
-                    "delivery fee, total, name, and address AND the caller clearly said yes."
+                    "Save the confirmed order. Call ONLY after reading back items, delivery fee, "
+                    "total, name, and address AND the caller clearly said yes."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "name": {"type": "string", "description": "Customer's name"},
-                        "address": {"type": "string", "description": "Customer's delivery address"},
-                        "delivery_area": {
-                            "type": "string",
-                            "description": "Delivery area (matches free_area or extra_area from YAML).",
-                        },
-                        "customer_confirmed": {
-                            "type": "boolean",
-                            "description": "Must be true only after caller explicitly says yes.",
-                        },
+                        "name": {"type": "string"},
+                        "address": {"type": "string"},
+                        "delivery_area": {"type": "string"},
+                        "customer_confirmed": {"type": "boolean"},
                     },
                     "required": ["name", "address", "delivery_area", "customer_confirmed"],
                 },
@@ -543,17 +564,147 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
         {
             "type": "function",
             "function": {
-                "name": "request_human_callback",
-                "description": (
-                    "Record a human callback request when the caller is upset, asks for a person, "
-                    "or needs something you cannot do. Do NOT pretend to transfer the call."
-                ),
+                "name": "get_order_status",
+                "description": "Look up order status and ETA from data/orders.jsonl (privacy-safe).",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "reason": {"type": "string", "description": "Short reason for callback"},
+                        "phone_or_name": {"type": "string", "description": "Order ID, caller name, or last 4+ phone digits"},
+                    },
+                    "required": ["phone_or_name"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "cancel_order",
+                "description": "Cancel an order if within the policy cancellation window, else offer callback.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "order_id": {"type": "string"},
+                    },
+                    "required": ["order_id"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "check_stock",
+                "description": "Check if a catalog item is in stock / available in business.yaml.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "item_name": {"type": "string"},
+                    },
+                    "required": ["item_name"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "check_open_status",
+                "description": "Check whether the business is currently open based on opening_hours.",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_delivery_info",
+                "description": "Return delivery/service availability, fee, and ETA for an area.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "area": {"type": "string"},
+                    },
+                    "required": ["area"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_offer_info",
+                "description": "Return current offers, promo codes, and loyalty details from business.yaml.",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "log_complaint",
+                "description": "Log a customer complaint (wrong/missing/cold/late/bad service) and trigger human callback.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "customer_name": {"type": "string"},
+                        "phone": {"type": "string"},
+                        "issue": {"type": "string"},
+                        "order_id": {"type": "string"},
+                    },
+                    "required": ["customer_name", "phone", "issue"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "request_refund",
+                "description": "Log a refund request in data/refunds.jsonl and return exact refund policy.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "order_id": {"type": "string"},
+                        "reason": {"type": "string"},
+                    },
+                    "required": ["order_id", "reason"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "request_human_callback",
+                "description": "Record a human callback request. Do NOT pretend to transfer the call.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "reason": {"type": "string"},
                     },
                     "required": ["reason"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "save_order_note",
+                "description": "Save an allergy, customization, or special instruction note on the current or saved order.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "order_id": {"type": "string", "description": "Order ID, or 'current' for the active cart."},
+                        "note": {"type": "string"},
+                    },
+                    "required": ["note"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_product_detail",
+                "description": "Return product/service details, price, allergens, prep/service time, and availability strictly from business.yaml.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "product_name": {"type": "string"},
+                    },
+                    "required": ["product_name"],
                 },
             },
         },
@@ -564,17 +715,58 @@ def _register_order_tools(
     llm: GroqLLMService,
     *,
     persona: dict[str, Any],
+    business: dict[str, Any],
     order_state: OrderState,
     caller_number: str,
     http_session: aiohttp.ClientSession | None,
 ) -> None:
-    """Register order and callback tools backed by deterministic Python logic."""
+    """Register all 12+ local business, catalog, policy, and order tools."""
     menu = persona["menu"]
     delivery = persona["delivery"]
     currency = persona["currency"]
+    policies = business.get("policies") or {}
 
     async def handle_update_order(params: FunctionCallParams) -> None:
+        order_id = str(params.arguments.get("order_id", "")).strip()
+        changes = str(params.arguments.get("changes", "")).strip()
         raw_items = params.arguments.get("items") or []
+
+        # Path A: modify an existing saved order within policy window.
+        if order_id and not raw_items:
+            window_min = int(policies.get("order_change_window_minutes", 5))
+
+            def _apply_change(rec: dict[str, Any]) -> dict[str, Any]:
+                if not can_modify_order(rec, window_min):
+                    raise ValueError(f"window_expired:{window_min}")
+                notes = list(rec.get("notes") or [])
+                if changes:
+                    notes.append(f"CHANGE: {changes}")
+                rec["notes"] = notes
+                return rec
+
+            try:
+                updated = await update_order_record(order_id, _apply_change)
+            except ValueError:
+                await params.result_callback(
+                    {
+                        "updated": False,
+                        "order_id": order_id,
+                        "policy": policies.get("order_change", ""),
+                        "message": f"Cannot change order after {window_min} minutes. Call shop or request callback.",
+                    }
+                )
+                return
+
+            if updated is None:
+                await params.result_callback({"updated": False, "error": "Order not found."})
+                return
+
+            await params.result_callback(
+                {"updated": True, "order_id": updated["order_id"], "notes": updated.get("notes", [])}
+            )
+            return
+
+        # Path B: update active call cart with deterministic Python arithmetic.
         delivery_area = params.arguments.get("delivery_area") or order_state.delivery_area
         calc = calculate_order(raw_items, menu, delivery, delivery_area)
 
@@ -583,6 +775,8 @@ def _register_order_tools(
         order_state.delivery_area = calc["delivery_area"]
         order_state.delivery_fee = calc["delivery_fee"]
         order_state.total = calc["total"]
+        if changes:
+            order_state.notes.append(changes)
 
         items_summary = ", ".join(f"{i['qty']}x {i['name']}" for i in calc["items"]) or "none"
         delivery_note = (
@@ -598,6 +792,7 @@ def _register_order_tools(
                 "delivery_fee": calc["delivery_fee"],
                 "total": calc["total"],
                 "currency": currency,
+                "notes": order_state.notes,
                 "unknown_items": calc["unknown_items"],
                 "readback_summary": f"{items_summary}. Total {calc['total']} {currency} with {delivery_note}.",
             }
@@ -611,20 +806,15 @@ def _register_order_tools(
 
         if not order_state.items:
             await params.result_callback(
-                {"saved": False, "error": "Order has no valid menu items yet."}
+                {"saved": False, "error": "Order has no valid catalog items yet."}
             )
             return
-
         if not customer_confirmed:
             await params.result_callback(
-                {
-                    "saved": False,
-                    "error": "Do not save until the caller explicitly confirms yes.",
-                }
+                {"saved": False, "error": "Do not save until the caller explicitly confirms yes."}
             )
             return
 
-        # Recompute total deterministically from the menu right before saving.
         calc = calculate_order(order_state.items, menu, delivery, delivery_area)
         record = {
             "caller_number": caller_number,
@@ -638,20 +828,116 @@ def _register_order_tools(
             "currency": currency,
             "name": name,
             "address": address,
+            "notes": list(order_state.notes),
         }
-        await save_order(record)
+        saved = await save_order(record)
+        order_state.last_order_id = saved["order_id"]
         order_state.confirmed = True
 
-        # Notify shop owner if Meta messaging rules allow it; otherwise logs clearly.
-        notified = await notify_owner_whatsapp(record, session=http_session)
-
+        notified = await notify_owner_whatsapp(saved, session=http_session)
         await params.result_callback(
             {
                 "saved": True,
+                "order_id": saved["order_id"],
                 "total": calc["total"],
                 "currency": currency,
+                "phone_last4": mask_phone(caller_number),
                 "owner_notified": notified,
                 "closing_script": format_script(persona["scripts"]["closing"], persona),
+            }
+        )
+
+    async def handle_get_order_status(params: FunctionCallParams) -> None:
+        query = str(params.arguments.get("phone_or_name", "")).strip() or caller_number
+        await params.result_callback(get_order_status(query, business))
+
+    async def handle_cancel_order(params: FunctionCallParams) -> None:
+        order_id = str(params.arguments.get("order_id", "")).strip() or order_state.last_order_id
+        verdict = evaluate_cancel_order(order_id, business)
+        if verdict.get("cancelled") and verdict.get("found"):
+            await update_order_record(order_id, lambda rec: {**rec, "status": "cancelled"})
+        elif verdict.get("needs_callback"):
+            await save_callback_request(
+                caller_number=caller_number,
+                reason=f"cancel_request_late:{order_id}",
+                persona_id=persona["persona_id"],
+            )
+            await notify_owner_text(
+                f"Cancel callback needed for order {order_id} ({mask_phone(caller_number)}).",
+                session=http_session,
+            )
+        await params.result_callback(verdict)
+
+    async def handle_check_stock(params: FunctionCallParams) -> None:
+        item_name = str(params.arguments.get("item_name", "")).strip()
+        await params.result_callback(check_stock(item_name, business))
+
+    async def handle_check_open_status(_params: FunctionCallParams) -> None:
+        await params.result_callback(check_open_status(business))
+
+    async def handle_get_delivery_info(params: FunctionCallParams) -> None:
+        area = str(params.arguments.get("area", "")).strip()
+        await params.result_callback(get_delivery_info(area, business))
+
+    async def handle_get_offer_info(_params: FunctionCallParams) -> None:
+        await params.result_callback(get_offer_info(business))
+
+    async def handle_log_complaint(params: FunctionCallParams) -> None:
+        cust_name = str(params.arguments.get("customer_name", "")).strip()
+        phone = str(params.arguments.get("phone", "")).strip() or caller_number
+        issue = str(params.arguments.get("issue", "")).strip()
+        order_id = str(params.arguments.get("order_id", "")).strip()
+
+        await save_complaint(
+            customer_name=cust_name,
+            phone=phone,
+            issue=issue,
+            order_id=order_id,
+            persona_id=persona["persona_id"],
+        )
+        await save_callback_request(
+            caller_number=phone,
+            reason=f"complaint:{issue[:120]}",
+            persona_id=persona["persona_id"],
+            notes=f"order_id={order_id}" if order_id else None,
+        )
+        await notify_owner_text(
+            f"COMPLAINT ({persona['business_name']}): order={order_id or 'n/a'}, "
+            f"caller={mask_phone(phone)}, issue={issue[:200]}",
+            session=http_session,
+        )
+        await params.result_callback(
+            {
+                "logged": True,
+                "callback_scheduled": True,
+                "complaint_policy": policies.get("complaint", ""),
+                "late_delivery_policy": policies.get("late_delivery", ""),
+                "phone_last4": mask_phone(phone),
+                "message": "Complaint logged. Owner will call you back in 10 minutes.",
+            }
+        )
+
+    async def handle_request_refund(params: FunctionCallParams) -> None:
+        order_id = str(params.arguments.get("order_id", "")).strip()
+        reason = str(params.arguments.get("reason", "")).strip()
+
+        await save_refund(
+            order_id=order_id,
+            reason=reason,
+            caller_number=caller_number,
+            persona_id=persona["persona_id"],
+        )
+        await notify_owner_text(
+            f"REFUND REQUEST ({persona['business_name']}): order={order_id}, "
+            f"caller={mask_phone(caller_number)}, reason={reason[:200]}",
+            session=http_session,
+        )
+        await params.result_callback(
+            {
+                "logged": True,
+                "order_id": order_id,
+                "refund_policy": policies.get("refund", ""),
+                "message": "Refund request logged. Owner will call you within 1 hour.",
             }
         )
 
@@ -662,12 +948,67 @@ def _register_order_tools(
             reason=reason,
             persona_id=persona["persona_id"],
         )
+        await notify_owner_text(
+            f"CALLBACK REQUEST ({persona['business_name']}): "
+            f"caller={mask_phone(caller_number)}, reason={reason[:200]}",
+            session=http_session,
+        )
         script = format_script(persona["scripts"]["human_transfer"], persona)
         await params.result_callback({"callback_recorded": True, "say": script})
 
+    async def handle_save_order_note(params: FunctionCallParams) -> None:
+        order_id = str(params.arguments.get("order_id", "current")).strip()
+        note = str(params.arguments.get("note", "")).strip()
+        if not note:
+            await params.result_callback({"saved": False, "error": "Note cannot be empty."})
+            return
+
+        if not order_id or order_id.lower() == "current":
+            order_state.notes.append(note)
+            await params.result_callback({"saved": True, "target": "current", "notes": order_state.notes})
+            return
+
+        def _append_note(rec: dict[str, Any]) -> dict[str, Any]:
+            notes = list(rec.get("notes") or [])
+            notes.append(note)
+            rec["notes"] = notes
+            return rec
+
+        updated = await update_order_record(order_id, _append_note)
+        if updated is None:
+            order_state.notes.append(note)
+            await params.result_callback(
+                {"saved": True, "target": "current", "note": "Saved to active order; order ID not found."}
+            )
+            return
+        await params.result_callback(
+            {"saved": True, "order_id": updated["order_id"], "notes": updated.get("notes", [])}
+        )
+
+    async def handle_get_product_detail(params: FunctionCallParams) -> None:
+        product_name = str(params.arguments.get("product_name", "")).strip()
+        detail = get_product_detail(product_name, business)
+        if detail.get("needs_callback"):
+            await save_callback_request(
+                caller_number=caller_number,
+                reason=f"unknown_product_question:{product_name}",
+                persona_id=persona["persona_id"],
+            )
+        await params.result_callback(detail)
+
     llm.register_function("update_order", handle_update_order)
     llm.register_function("confirm_order", handle_confirm_order)
+    llm.register_function("get_order_status", handle_get_order_status)
+    llm.register_function("cancel_order", handle_cancel_order)
+    llm.register_function("check_stock", handle_check_stock)
+    llm.register_function("check_open_status", handle_check_open_status)
+    llm.register_function("get_delivery_info", handle_get_delivery_info)
+    llm.register_function("get_offer_info", handle_get_offer_info)
+    llm.register_function("log_complaint", handle_log_complaint)
+    llm.register_function("request_refund", handle_request_refund)
     llm.register_function("request_human_callback", handle_human_callback)
+    llm.register_function("save_order_note", handle_save_order_note)
+    llm.register_function("get_product_detail", handle_get_product_detail)
 
 
 # ---------------------------------------------------------------------------
@@ -725,6 +1066,7 @@ async def run_bot(
     _register_order_tools(
         llm,
         persona=persona,
+        business=resources.business,
         order_state=order_state,
         caller_number=caller_number,
         http_session=http_session,

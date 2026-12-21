@@ -28,6 +28,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY bot.py server.py prompt.py download_models.py test.py ./
 COPY utils ./utils
 COPY personas ./personas
+COPY knowledge ./knowledge
 COPY static ./static
 
 # Pre-download Faster-Whisper base and all 3 Piper voices with MODEL_CARD licence checks.
