@@ -39,7 +39,7 @@ Every question is answered strictly from **`knowledge/business.yaml`** + **`pers
 | Product/service details ("Kottu eke monada?" / dosage / haircut details) | `get_product_detail(product_name)` — reads `catalog_detailed` strictly |
 | Spicy / allergens / availability / stock | `get_product_detail` + `check_stock(item_name)` (suggests alternatives if out of stock) |
 | Customization / allergy note ("No onion, extra spicy") | `save_order_note(order_id, note)` |
-| Order status / ETA ("Mage order eka koheda?") | `get_order_status(phone_or_name)` — privacy-safe (last 4 digits only) |
+| Order status / ETA ("Mage order eka koheda?") | `get_order_status(order_id?)` — authorized strictly from the active WhatsApp caller number (optional `order_id` selects only among that caller's own orders) |
 | Cancel / Change order | `cancel_order(order_id)` / `update_order(order_id, changes)` — enforces 5-minute policy window |
 | Wrong / missing / cold / late delivery / complaint | Apologise, explain policy, `log_complaint` (`data/complaints.jsonl`), log callback, notify owner if configured |
 | Refund request | Explain `policies.refund`, `request_refund` (`data/refunds.jsonl`), notify owner |
@@ -284,7 +284,7 @@ LICENSE, THIRD_PARTY_LICENSES.md, CONTRIBUTING.md
 
 - **Default fallback phrasing:** Some default fallback messages in `prompt.py` and `utils/business_tools.py` use Sri Lankan Singlish (matching the demo shop); adjust them if deploying in another language/region.
 - **Public holidays:** `check_open_status()` automatically checks daily hours and the Friday prayer break, while holiday dates (e.g., Poya Day) are returned as text for the agent to mention.
-- **Order lookup safety:** Calling `get_order_status()` with a name only can be ambiguous for common names; prefer `order_id` or the caller's phone digits (only the last 4 digits are returned).
+- **Order lookup authorization:** `get_order_status()` verifies ownership strictly in SQL using the normalized active WhatsApp caller number (`caller_number_norm`). An optional `order_id` only selects among that caller's own orders — names, phone suffixes, and foreign order IDs never grant access, unusable caller identities fail closed, and missing/unauthorized lookups return the same generic `"Order not found."` response. When a caller has multiple orders and omits `order_id`, only their most recent order is returned.
 - **LLM input budget:** Full business context + 13 tool schemas add ~2,400–2,800 input tokens per turn; monitor Groq rate limits (`429`) and TTFT latency.
 - **CI:** [.github/workflows/auto-commit.yml](.github/workflows/auto-commit.yml) runs `python -m py_compile bot.py server.py` and `python test.py --persona --order --business` on every push to `main`.
 

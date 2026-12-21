@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS orders (
     timestamp TEXT NOT NULL,
     status TEXT NOT NULL,
     caller_number TEXT,
+    caller_number_norm TEXT,
     business_name TEXT,
     persona_id TEXT,
     name TEXT,
@@ -109,6 +110,26 @@ def get_db_path() -> Path:
     return get_data_dir() / "shop.db"
 
 
+def _ensure_orders_caller_norm(conn: sqlite3.Connection) -> None:
+    """Safely migrate legacy SQLite DBs to include indexed `caller_number_norm`."""
+    cols = {row["name"] for row in conn.execute("PRAGMA table_info(orders)").fetchall()}
+    if "caller_number_norm" not in cols:
+        conn.execute("ALTER TABLE orders ADD COLUMN caller_number_norm TEXT")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_orders_caller_norm ON orders(caller_number_norm, timestamp DESC)"
+    )
+    missing_rows = conn.execute(
+        "SELECT order_id, caller_number FROM orders WHERE caller_number_norm IS NULL"
+    ).fetchall()
+    for row in missing_rows:
+        norm = normalize_caller_number(row["caller_number"])
+        if norm is not None:
+            conn.execute(
+                "UPDATE orders SET caller_number_norm = ? WHERE order_id = ?",
+                (norm, row["order_id"]),
+            )
+
+
 def _connect() -> sqlite3.Connection:
     """Open a WAL-mode SQLite connection with row factory and busy timeout."""
     db_path = get_db_path()
@@ -119,6 +140,7 @@ def _connect() -> sqlite3.Connection:
     conn.execute("PRAGMA busy_timeout=5000;")
     conn.execute("PRAGMA foreign_keys=ON;")
     conn.executescript(_SCHEMA_SQL)
+    _ensure_orders_caller_norm(conn)
     return conn
 
 
@@ -149,6 +171,29 @@ def check_db_health() -> tuple[bool, str]:
 def generate_order_id() -> str:
     """Return a short human-friendly order ID (e.g. 'ORD-4F9A12')."""
     return f"ORD-{secrets.token_hex(3).upper()}"
+
+
+def normalize_caller_number(phone: str | None) -> str | None:
+    """Normalize a caller phone number to canonical digits for strict ownership checks.
+
+    Strips formatting punctuation (`+`, spaces, `-`, `(`, `)`, `.`) and a leading
+    `00` international prefix. Returns None when missing, synthetic (e.g.
+    `unknown`, `browser-test`), containing letters, or shorter than 7 digits.
+    Never performs suffix matching.
+    """
+    if not phone:
+        return None
+    raw = str(phone).strip()
+    if not raw or raw.lower() in {"unknown", "anonymous", "private", "browser-test", "none", "null"}:
+        return None
+    if any(ch.isalpha() for ch in raw):
+        return None
+    digits = "".join(ch for ch in raw if ch.isdigit())
+    if digits.startswith("00") and len(digits) > 4:
+        digits = digits[2:]
+    if len(digits) < 7:
+        return None
+    return digits
 
 
 def mask_phone(phone: str | None) -> str:
@@ -216,11 +261,14 @@ async def mark_webhook_processed(idempotency_key: str) -> bool:
 
 def save_order_sync(order: dict[str, Any]) -> dict[str, Any]:
     """Insert a confirmed order atomically into SQLite."""
+    caller_number = order.get("caller_number") or "unknown"
+    caller_number_norm = normalize_caller_number(caller_number)
     record = {
         "order_id": order.get("order_id") or generate_order_id(),
         "timestamp": order.get("timestamp") or _now_iso(),
         "status": order.get("status") or "preparing",
-        "caller_number": order.get("caller_number") or "unknown",
+        "caller_number": caller_number,
+        "caller_number_norm": caller_number_norm,
         "business_name": order.get("business_name") or "",
         "persona_id": order.get("persona_id") or "",
         "name": order.get("name") or "",
@@ -239,16 +287,17 @@ def save_order_sync(order: dict[str, Any]) -> dict[str, Any]:
         conn.execute(
             """
             INSERT INTO orders (
-                order_id, timestamp, status, caller_number, business_name, persona_id,
-                name, address, delivery_area, delivery_fee, subtotal, total, currency,
-                eta, items_json, notes_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                order_id, timestamp, status, caller_number, caller_number_norm,
+                business_name, persona_id, name, address, delivery_area,
+                delivery_fee, subtotal, total, currency, eta, items_json, notes_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 record["order_id"],
                 record["timestamp"],
                 record["status"],
                 record["caller_number"],
+                record["caller_number_norm"],
                 record["business_name"],
                 record["persona_id"],
                 record["name"],
@@ -275,6 +324,65 @@ def save_order_sync(order: dict[str, Any]) -> dict[str, Any]:
     except Exception:
         metrics.inc("storage_failures")
         raise
+    finally:
+        conn.close()
+
+
+def find_orders_for_caller_sync(
+    caller_number: str | None,
+    order_id: str | None = None,
+    limit: int = 2,
+) -> list[dict[str, Any]]:
+    """Query ONLY orders owned by the normalized active caller number in SQL.
+
+    Fails closed (returns []) when `caller_number` is missing or unusable.
+    When `order_id` is provided, it only narrows among orders already owned by
+    that caller — an order ID alone never grants access.
+    """
+    norm_caller = normalize_caller_number(caller_number)
+    if norm_caller is None:
+        return []
+
+    target_order_id = (order_id or "").strip().upper()
+    conn = _connect()
+    try:
+        if target_order_id:
+            rows = conn.execute(
+                """
+                SELECT * FROM orders
+                WHERE caller_number_norm = ? AND UPPER(order_id) = ?
+                ORDER BY timestamp DESC
+                LIMIT 1
+                """,
+                (norm_caller, target_order_id),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT * FROM orders
+                WHERE caller_number_norm = ?
+                ORDER BY timestamp DESC
+                LIMIT ?
+                """,
+                (norm_caller, max(1, int(limit))),
+            ).fetchall()
+        return [_row_to_order(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def find_order_by_id_sync(order_id: str) -> dict[str, Any] | None:
+    """Return a single order by exact order ID (for internal order actions)."""
+    target_id = (order_id or "").strip().upper()
+    if not target_id:
+        return None
+    conn = _connect()
+    try:
+        row = conn.execute(
+            "SELECT * FROM orders WHERE UPPER(order_id) = ? LIMIT 1",
+            (target_id,),
+        ).fetchone()
+        return _row_to_order(row) if row is not None else None
     finally:
         conn.close()
 

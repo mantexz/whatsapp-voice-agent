@@ -598,13 +598,20 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
             "type": "function",
             "function": {
                 "name": "get_order_status",
-                "description": "Look up order status and ETA from data/orders.jsonl (privacy-safe).",
+                "description": (
+                    "Look up status and ETA ONLY for orders belonging to the active WhatsApp "
+                    "caller. Ownership is verified automatically from the active call number; "
+                    "do NOT ask for or accept a name, phone suffix, or arbitrary phone number "
+                    "as authorization. Omit `order_id` to get the caller's most recent order."
+                ),
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "phone_or_name": {"type": "string", "description": "Order ID, caller name, or last 4+ phone digits"},
+                        "order_id": {
+                            "type": "string",
+                            "description": "Optional order ID to select among the active caller's own orders.",
+                        },
                     },
-                    "required": ["phone_or_name"],
                 },
             },
         },
@@ -881,8 +888,11 @@ def _register_order_tools(
         )
 
     async def handle_get_order_status(params: FunctionCallParams) -> None:
-        query = str(params.arguments.get("phone_or_name", "")).strip() or caller_number
-        await params.result_callback(get_order_status(query, business))
+        # Authorize STRICTLY from the active call's `caller_number`, never from LLM arguments.
+        order_id = str(params.arguments.get("order_id", "")).strip() or None
+        result = get_order_status(caller_number, order_id=order_id, business=business)
+        log_event(logger, "order_status_lookup", found=bool(result.get("found")))
+        await params.result_callback(result)
 
     async def handle_cancel_order(params: FunctionCallParams) -> None:
         order_id = str(params.arguments.get("order_id", "")).strip() or order_state.last_order_id

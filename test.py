@@ -83,11 +83,14 @@ from utils.personality_manager import (
 from utils.storage import (
     backup_database,
     check_db_health,
+    find_orders_for_caller_sync,
+    get_db_path,
     list_callbacks_sync,
     list_complaints_sync,
     list_orders_sync,
     list_refunds_sync,
     mark_webhook_processed_sync,
+    normalize_caller_number,
     prune_old_records,
     save_callback_sync,
     save_order_sync,
@@ -296,12 +299,88 @@ def test_business() -> str:
                 }
             )
 
-            # Status lookup masks phone to last 4 digits only
-            st = get_order_status("4567", business)
+            # Status lookup strictly scoped to the active caller number
+            older_ts = (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat()
+            save_order_sync(
+                {
+                    "order_id": "ORD-AMAL01",
+                    "status": "preparing",
+                    "timestamp": older_ts,
+                    "caller_number": "+94 77 123 4567",
+                    "name": "Amal",
+                    "address": "12 Lake Rd",
+                    "items": [{"name": "Chicken Burger", "qty": 1, "price": 950}],
+                    "delivery_fee": 0,
+                    "total": 950,
+                    "currency": "LKR",
+                }
+            )
+            # 1. Caller retrieves their own most recent order (normalized formatting)
+            st = get_order_status("0094-77-123-4567", business=business)
             assert st["found"] is True
             assert st["order_id"] == recent["order_id"]
-            assert st["phone_last4"] == "***4567"
-            assert "address" not in st
+            assert st["multiple_orders"] is True
+            assert st["eta"] == "30 mins"
+            # Privacy: response must NOT leak address, name, or caller phone
+            assert "address" not in st and "name" not in st and "caller_number" not in st
+
+            # 2. Caller selects an earlier order they OWN using order_id
+            earlier = get_order_status("94771234567", order_id="ORD-AMAL01", business=business)
+            assert earlier["found"] is True and earlier["order_id"] == "ORD-AMAL01"
+            assert "multiple_orders" not in earlier
+
+            # 3. Caller CANNOT retrieve another customer's order via order_id, name, or phone suffix
+            not_found_foreign_id = get_order_status("+94771234567", order_id="ORD-OLD002", business=business)
+            not_found_missing_id = get_order_status("+94771234567", order_id="ORD-NOPE99", business=business)
+            assert not_found_foreign_id == not_found_missing_id == {
+                "found": False,
+                "status": "not found",
+                "message": "Order not found.",
+            }
+            assert get_order_status("+94771234567", order_id="Saman", business=business) == not_found_missing_id
+            assert get_order_status("+94771234567", order_id="6543", business=business) == not_found_missing_id
+
+            # 4. Name, phone suffix, or unusable caller identity MUST fail closed
+            for bad_caller in ("", None, "unknown", "browser-test", "Amal", "4567", "9477ABC4567"):
+                assert normalize_caller_number(bad_caller) is None
+                assert get_order_status(bad_caller, order_id="ORD-NEW001", business=business) == not_found_missing_id
+                assert find_orders_for_caller_sync(bad_caller) == []
+
+            # 5. Equivalent phone formatting normalizes identically
+            assert (
+                normalize_caller_number("+94 (77) 123-4567")
+                == normalize_caller_number("0094 77 123 4567")
+                == normalize_caller_number("94771234567")
+            )
+
+            # 6. Legacy SQLite migration: table without caller_number_norm backfills safely
+            legacy_db = Path(tmp) / "legacy.db"
+            conn = sqlite3.connect(str(legacy_db))
+            conn.execute(
+                """
+                CREATE TABLE orders (
+                    order_id TEXT PRIMARY KEY, timestamp TEXT NOT NULL, status TEXT NOT NULL,
+                    caller_number TEXT, business_name TEXT, persona_id TEXT, name TEXT,
+                    address TEXT, delivery_area TEXT, delivery_fee REAL DEFAULT 0,
+                    subtotal REAL DEFAULT 0, total REAL DEFAULT 0, currency TEXT,
+                    eta TEXT, items_json TEXT NOT NULL, notes_json TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "INSERT INTO orders VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    "ORD-LEG001", recent["timestamp"], "preparing", "+94 77 555 8888",
+                    "Shop", "p1", "Nimal", "Addr", "town", 0, 1000, 1000, "LKR", None, "[]", "[]",
+                ),
+            )
+            conn.commit()
+            conn.close()
+            os.environ["DB_PATH"] = str(legacy_db)
+            migrated = get_order_status("94775558888", business=business)
+            assert migrated["found"] is True and migrated["order_id"] == "ORD-LEG001"
+            assert get_order_status("+94771234567", order_id="ORD-LEG001", business=business)["found"] is False
+            os.environ.pop("DB_PATH", None)
 
             # Cancel policy: within 5 mins allowed, after 5 mins blocked + callback
             assert evaluate_cancel_order("ORD-NEW001", business)["cancelled"] is True

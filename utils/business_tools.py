@@ -14,8 +14,10 @@ from zoneinfo import ZoneInfo
 
 from utils.order_parser import match_menu_item
 from utils.storage import (
-    list_orders_sync,
+    find_order_by_id_sync,
+    find_orders_for_caller_sync,
     mask_phone,
+    normalize_caller_number,
     save_complaint_sync,
     save_refund_sync,
 )
@@ -249,33 +251,41 @@ def get_offer_info(business: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _find_matching_order(phone_or_name: str) -> dict[str, Any] | None:
-    """Find the most recent matching order without exposing full phone/address."""
-    query = (phone_or_name or "").strip()
-    if not query:
-        return None
-    norm_q = _normalize(query)
-    digits_q = "".join(ch for ch in query if ch.isdigit())
-
-    records = list_orders_sync(limit=200)
-    for rec in records:
-        oid = str(rec.get("order_id", "")).strip().upper()
-        if oid and oid == query.upper():
-            return rec
-        name_norm = _normalize(str(rec.get("name", "")))
-        if norm_q and name_norm and (norm_q == name_norm or (len(norm_q) >= 3 and norm_q in name_norm)):
-            return rec
-        phone_digits = "".join(ch for ch in str(rec.get("caller_number", "")) if ch.isdigit())
-        if len(digits_q) >= 4 and phone_digits.endswith(digits_q):
-            return rec
-    return None
+_GENERIC_ORDER_NOT_FOUND: dict[str, Any] = {
+    "found": False,
+    "status": "not found",
+    "message": "Order not found.",
+}
 
 
-def get_order_status(phone_or_name: str, business: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Look up order status and ETA in data/orders.jsonl (privacy-safe: last 4 digits only)."""
-    rec = _find_matching_order(phone_or_name)
-    if rec is None:
-        return {"found": False, "status": "not found", "message": "No matching order found."}
+def get_order_status(
+    caller_number: str | None,
+    order_id: str | None = None,
+    business: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return status and ETA ONLY for orders owned by the active caller number.
+
+    Authorization rules:
+    - Fails closed if `caller_number` is missing or cannot be normalized.
+    - Ownership is enforced in SQL using the normalized active caller number.
+    - Optional `order_id` selects only among orders owned by that caller; never
+      grants access to another customer's order.
+    - Never accepts names or phone suffixes as authorization.
+    - Returns a generic "Order not found." response when no owned order matches
+      so callers cannot probe whether another customer's order exists.
+    - When a caller has multiple orders and supplies no `order_id`, returns only
+      the most recent owned order and notes that an order ID can select earlier ones.
+    """
+    if normalize_caller_number(caller_number) is None:
+        return dict(_GENERIC_ORDER_NOT_FOUND)
+
+    clean_order_id = (order_id or "").strip() or None
+    owned_orders = find_orders_for_caller_sync(caller_number, order_id=clean_order_id, limit=2)
+    if not owned_orders:
+        return dict(_GENERIC_ORDER_NOT_FOUND)
+
+    rec = owned_orders[0]
+    has_more = clean_order_id is None and len(owned_orders) > 1
 
     dos = (business or {}).get("delivery_or_service") or {}
     times = dos.get("delivery_time_minutes") or {}
@@ -286,17 +296,22 @@ def get_order_status(phone_or_name: str, business: dict[str, Any] | None = None)
     items_summary = ", ".join(
         f"{i.get('qty', 1)}x {i.get('name', '')}" for i in (rec.get("items") or [])
     )
-    return {
+    response: dict[str, Any] = {
         "found": True,
         "order_id": rec.get("order_id"),
         "status": rec.get("status", "preparing"),
-        "eta": rec.get("eta", default_eta),
+        "eta": rec.get("eta") or default_eta,
         "items_summary": items_summary,
         "total": rec.get("total"),
         "currency": rec.get("currency", ""),
-        "phone_last4": mask_phone(rec.get("caller_number")),
         "notes": rec.get("notes", []),
     }
+    if has_more:
+        response["multiple_orders"] = True
+        response["message"] = (
+            "Showing your most recent order. Share an order ID to check an earlier order."
+        )
+    return response
 
 
 def can_modify_order(record: dict[str, Any], window_minutes: int, now: datetime | None = None) -> bool:
@@ -319,7 +334,7 @@ def evaluate_cancel_order(
     """Check whether an order can be cancelled under the policy window."""
     policies = business.get("policies") or {}
     window_min = int(policies.get("cancel_window_minutes", 5))
-    rec = _find_matching_order(order_id)
+    rec = find_order_by_id_sync(order_id)
     if rec is None:
         return {"found": False, "cancelled": False, "message": "Order not found."}
     if rec.get("status") == "cancelled":
