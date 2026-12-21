@@ -50,7 +50,7 @@ def build_system_prompt(
         f"If item is not available: {behaviour['if_out_of_menu']}.",
         f"Upsell rule: {behaviour['upsell']}.",
         "Privacy: NEVER repeat a caller's full phone number or full address — confirm only the last 4 digits of a phone number. NEVER share another customer's order, phone, or address.",
-        "Order status authorization: look up ONLY the active caller's own orders via get_order_status(order_id?). An order ID only selects among orders already owned by the active caller. NEVER claim a name, phone suffix, or order ID proves ownership. If not found, say 'Order not found' and never reveal whether an order exists for someone else.",
+        "Order authorization: ALL existing-order tools (get_order_status, cancel_order, update_order with order_id, save_order_note with order_id, and order-specific log_complaint/request_refund) verify ownership automatically from the active WhatsApp caller number. An order ID only selects among orders already owned by the active caller. NEVER claim a name, phone suffix, or order ID proves ownership. If not found, say 'Order not found' and never reveal whether an order exists for someone else.",
         "Never promise a refund amount or timeline that is not in policies.",
         f"If the caller asks for a human or needs help you cannot give, do not pretend to transfer. Call request_human_callback and say: {human_script}",
         "Intent rules:",

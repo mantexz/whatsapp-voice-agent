@@ -66,14 +66,16 @@ from pipecat.turns.user_turn_strategies import UserTurnStrategies
 
 from prompt import build_system_prompt
 from utils.business_tools import (
-    can_modify_order,
+    append_order_note_for_caller_sync,
+    cancel_order_for_caller_sync,
     check_open_status,
     check_stock,
-    evaluate_cancel_order,
     get_delivery_info,
     get_offer_info,
     get_order_status,
     get_product_detail,
+    update_saved_order_for_caller_sync,
+    verify_order_ownership_sync,
 )
 from utils.llm_provider import (
     DEFAULT_GROQ_MODEL,
@@ -106,7 +108,6 @@ from utils.storage import (
     save_complaint,
     save_order,
     save_refund,
-    update_order_record,
 )
 
 logger = logging.getLogger(__name__)
@@ -549,8 +550,9 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                 "name": "update_order",
                 "description": (
                     "Update the active call order cart using `items` (Python calculates authoritative "
-                    "prices, delivery fee, and total), OR update an existing saved order using "
-                    "`order_id` and `changes` (enforces the policy modify window)."
+                    "prices, delivery fee, and total), OR update an existing saved order owned by "
+                    "the active caller using `order_id` and `changes` (enforces the policy modify "
+                    "window). An order ID alone never authorizes access to another caller's order."
                 ),
                 "parameters": {
                     "type": "object",
@@ -568,7 +570,7 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
                             },
                         },
                         "delivery_area": {"type": "string", "description": "Optional delivery/service area."},
-                        "order_id": {"type": "string", "description": "Existing order ID to modify."},
+                        "order_id": {"type": "string", "description": "Optional order ID selecting among the active caller's own orders."},
                         "changes": {"type": "string", "description": "Requested change/customization note."},
                     },
                 },
@@ -619,11 +621,15 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
             "type": "function",
             "function": {
                 "name": "cancel_order",
-                "description": "Cancel an order if within the policy cancellation window, else offer callback.",
+                "description": (
+                    "Cancel an order owned by the active caller if within the policy cancellation "
+                    "window, else offer a callback. An order ID only selects among the active "
+                    "caller's own orders."
+                ),
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "order_id": {"type": "string"},
+                        "order_id": {"type": "string", "description": "Order ID belonging to the active caller."},
                     },
                     "required": ["order_id"],
                 },
@@ -677,16 +683,20 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
             "type": "function",
             "function": {
                 "name": "log_complaint",
-                "description": "Log a customer complaint (wrong/missing/cold/late/bad service) and trigger human callback.",
+                "description": (
+                    "Log a customer complaint (wrong/missing/cold/late/bad service) and trigger a "
+                    "human callback. General complaints omit `order_id`. If `order_id` is supplied, "
+                    "it is verified against the active caller's orders. Ownership always comes from "
+                    "the active call number, never from spoken phone numbers."
+                ),
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "customer_name": {"type": "string"},
-                        "phone": {"type": "string"},
                         "issue": {"type": "string"},
-                        "order_id": {"type": "string"},
+                        "order_id": {"type": "string", "description": "Optional order ID owned by the active caller."},
                     },
-                    "required": ["customer_name", "phone", "issue"],
+                    "required": ["customer_name", "issue"],
                 },
             },
         },
@@ -694,14 +704,18 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
             "type": "function",
             "function": {
                 "name": "request_refund",
-                "description": "Log a refund request in data/refunds.jsonl and return exact refund policy.",
+                "description": (
+                    "Log a refund request in SQLite (data/shop.db) and return the exact refund "
+                    "policy. Omit `order_id` for general refund requests. If `order_id` is supplied, "
+                    "it is verified against the active caller's orders."
+                ),
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "order_id": {"type": "string"},
+                        "order_id": {"type": "string", "description": "Optional order ID owned by the active caller."},
                         "reason": {"type": "string"},
                     },
-                    "required": ["order_id", "reason"],
+                    "required": ["reason"],
                 },
             },
         },
@@ -723,11 +737,15 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
             "type": "function",
             "function": {
                 "name": "save_order_note",
-                "description": "Save an allergy, customization, or special instruction note on the current or saved order.",
+                "description": (
+                    "Save an allergy, customization, or special instruction note. Use 'current' "
+                    "(or omit `order_id`) for the active cart; specify `order_id` only for an "
+                    "existing order owned by the active caller."
+                ),
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "order_id": {"type": "string", "description": "Order ID, or 'current' for the active cart."},
+                        "order_id": {"type": "string", "description": "Order ID owned by the active caller, or 'current' for the active cart."},
                         "note": {"type": "string"},
                     },
                     "required": ["note"],
@@ -771,39 +789,20 @@ def _register_order_tools(
         changes = str(params.arguments.get("changes", "")).strip()
         raw_items = params.arguments.get("items") or []
 
-        # Path A: modify an existing saved order within policy window.
+        # Path A: modify an existing saved order owned by the active caller within policy window.
         if order_id and not raw_items:
-            window_min = int(policies.get("order_change_window_minutes", 5))
-
-            def _apply_change(rec: dict[str, Any]) -> dict[str, Any]:
-                if not can_modify_order(rec, window_min):
-                    raise ValueError(f"window_expired:{window_min}")
-                notes = list(rec.get("notes") or [])
-                if changes:
-                    notes.append(f"CHANGE: {changes}")
-                rec["notes"] = notes
-                return rec
-
-            try:
-                updated = await update_order_record(order_id, _apply_change)
-            except ValueError:
-                await params.result_callback(
-                    {
-                        "updated": False,
-                        "order_id": order_id,
-                        "policy": policies.get("order_change", ""),
-                        "message": f"Cannot change order after {window_min} minutes. Call shop or request callback.",
-                    }
-                )
-                return
-
-            if updated is None:
+            result = await asyncio.to_thread(
+                update_saved_order_for_caller_sync,
+                caller_number,
+                order_id,
+                changes,
+                business,
+            )
+            log_event(logger, "order_update_existing", updated=bool(result.get("updated")))
+            if not result.get("found"):
                 await params.result_callback({"updated": False, "error": "Order not found."})
                 return
-
-            await params.result_callback(
-                {"updated": True, "order_id": updated["order_id"], "notes": updated.get("notes", [])}
-            )
+            await params.result_callback(result)
             return
 
         # Path B: update active call cart with deterministic Python arithmetic.
@@ -895,18 +894,28 @@ def _register_order_tools(
         await params.result_callback(result)
 
     async def handle_cancel_order(params: FunctionCallParams) -> None:
+        # Authorize AND mutate strictly inside one SQLite transaction scoped to `caller_number`.
         order_id = str(params.arguments.get("order_id", "")).strip() or order_state.last_order_id
-        verdict = evaluate_cancel_order(order_id, business)
-        if verdict.get("cancelled") and verdict.get("found"):
-            await update_order_record(order_id, lambda rec: {**rec, "status": "cancelled"})
-        elif verdict.get("needs_callback"):
+        verdict = await asyncio.to_thread(
+            cancel_order_for_caller_sync,
+            caller_number,
+            order_id,
+            business,
+        )
+        log_event(
+            logger,
+            "order_cancel_attempt",
+            found=bool(verdict.get("found")),
+            cancelled=bool(verdict.get("cancelled")),
+        )
+        if verdict.get("needs_callback"):
             await save_callback_request(
                 caller_number=caller_number,
-                reason=f"cancel_request_late:{order_id}",
+                reason=f"cancel_request_late:{verdict.get('order_id', '')}",
                 persona_id=persona["persona_id"],
             )
             await notify_owner_text(
-                f"Cancel callback needed for order {order_id} ({mask_phone(caller_number)}).",
+                f"Cancel callback needed for order {verdict.get('order_id', '')} ({mask_phone(caller_number)}).",
                 session=http_session,
             )
         await params.result_callback(verdict)
@@ -927,26 +936,34 @@ def _register_order_tools(
 
     async def handle_log_complaint(params: FunctionCallParams) -> None:
         cust_name = str(params.arguments.get("customer_name", "")).strip()
-        phone = str(params.arguments.get("phone", "")).strip() or caller_number
         issue = str(params.arguments.get("issue", "")).strip()
-        order_id = str(params.arguments.get("order_id", "")).strip()
+        raw_order_id = str(params.arguments.get("order_id", "")).strip()
+
+        verified_order_id = ""
+        if raw_order_id:
+            owned = await asyncio.to_thread(verify_order_ownership_sync, caller_number, raw_order_id)
+            if owned is None:
+                log_event(logger, "complaint_order_unverified")
+                await params.result_callback({"logged": False, "found": False, "message": "Order not found."})
+                return
+            verified_order_id = str(owned["order_id"])
 
         await save_complaint(
             customer_name=cust_name,
-            phone=phone,
+            phone=caller_number,
             issue=issue,
-            order_id=order_id,
+            order_id=verified_order_id,
             persona_id=persona["persona_id"],
         )
         await save_callback_request(
-            caller_number=phone,
+            caller_number=caller_number,
             reason=f"complaint:{issue[:120]}",
             persona_id=persona["persona_id"],
-            notes=f"order_id={order_id}" if order_id else None,
+            notes=f"order_id={verified_order_id}" if verified_order_id else None,
         )
         await notify_owner_text(
-            f"COMPLAINT ({persona['business_name']}): order={order_id or 'n/a'}, "
-            f"caller={mask_phone(phone)}, issue={issue[:200]}",
+            f"COMPLAINT ({persona['business_name']}): order={verified_order_id or 'n/a'}, "
+            f"caller={mask_phone(caller_number)}, issue={issue[:200]}",
             session=http_session,
         )
         await params.result_callback(
@@ -955,30 +972,38 @@ def _register_order_tools(
                 "callback_scheduled": True,
                 "complaint_policy": policies.get("complaint", ""),
                 "late_delivery_policy": policies.get("late_delivery", ""),
-                "phone_last4": mask_phone(phone),
                 "message": "Complaint logged. Owner will call you back in 10 minutes.",
             }
         )
 
     async def handle_request_refund(params: FunctionCallParams) -> None:
-        order_id = str(params.arguments.get("order_id", "")).strip()
+        raw_order_id = str(params.arguments.get("order_id", "")).strip()
         reason = str(params.arguments.get("reason", "")).strip()
 
+        verified_order_id = ""
+        if raw_order_id:
+            owned = await asyncio.to_thread(verify_order_ownership_sync, caller_number, raw_order_id)
+            if owned is None:
+                log_event(logger, "refund_order_unverified")
+                await params.result_callback({"logged": False, "found": False, "message": "Order not found."})
+                return
+            verified_order_id = str(owned["order_id"])
+
         await save_refund(
-            order_id=order_id,
+            order_id=verified_order_id,
             reason=reason,
             caller_number=caller_number,
             persona_id=persona["persona_id"],
         )
         await notify_owner_text(
-            f"REFUND REQUEST ({persona['business_name']}): order={order_id}, "
+            f"REFUND REQUEST ({persona['business_name']}): order={verified_order_id or 'n/a'}, "
             f"caller={mask_phone(caller_number)}, reason={reason[:200]}",
             session=http_session,
         )
         await params.result_callback(
             {
                 "logged": True,
-                "order_id": order_id,
+                "order_id": verified_order_id,
                 "refund_policy": policies.get("refund", ""),
                 "message": "Refund request logged. Owner will call you within 1 hour.",
             }
@@ -1000,33 +1025,27 @@ def _register_order_tools(
         await params.result_callback({"callback_recorded": True, "say": script})
 
     async def handle_save_order_note(params: FunctionCallParams) -> None:
-        order_id = str(params.arguments.get("order_id", "current")).strip()
+        order_id = str(params.arguments.get("order_id", "")).strip()
         note = str(params.arguments.get("note", "")).strip()
         if not note:
-            await params.result_callback({"saved": False, "error": "Note cannot be empty."})
+            await params.result_callback({"saved": False, "message": "Note cannot be empty."})
             return
 
+        # Only target the active cart when explicitly omitted or 'current'.
         if not order_id or order_id.lower() == "current":
             order_state.notes.append(note)
             await params.result_callback({"saved": True, "target": "current", "notes": order_state.notes})
             return
 
-        def _append_note(rec: dict[str, Any]) -> dict[str, Any]:
-            notes = list(rec.get("notes") or [])
-            notes.append(note)
-            rec["notes"] = notes
-            return rec
-
-        updated = await update_order_record(order_id, _append_note)
-        if updated is None:
-            order_state.notes.append(note)
-            await params.result_callback(
-                {"saved": True, "target": "current", "note": "Saved to active order; order ID not found."}
-            )
-            return
-        await params.result_callback(
-            {"saved": True, "order_id": updated["order_id"], "notes": updated.get("notes", [])}
+        # Existing order ID: verify ownership atomically; NEVER fall back to active cart.
+        result = await asyncio.to_thread(
+            append_order_note_for_caller_sync,
+            caller_number,
+            order_id,
+            note,
         )
+        log_event(logger, "order_note_existing", saved=bool(result.get("saved")))
+        await params.result_callback(result)
 
     async def handle_get_product_detail(params: FunctionCallParams) -> None:
         product_name = str(params.arguments.get("product_name", "")).strip()

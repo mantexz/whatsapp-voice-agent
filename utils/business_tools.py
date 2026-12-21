@@ -1,8 +1,9 @@
 """Deterministic business-knowledge and order-management tool logic.
 
-All 12 tools work locally on CPU using `knowledge/business.yaml` and JSONL files
-under `data/`. Zero external APIs, zero hard-coded shop details, privacy-safe
-(never exposes full phone numbers or another customer's address).
+All tools work locally on CPU using `knowledge/business.yaml` and SQLite
+(`data/shop.db`). Zero external APIs, zero hard-coded shop details, privacy-safe
+(strictly authorizes existing-order reads and mutations by normalized active
+caller number; never exposes full phone numbers or another customer's order).
 """
 
 from __future__ import annotations
@@ -14,12 +15,12 @@ from zoneinfo import ZoneInfo
 
 from utils.order_parser import match_menu_item
 from utils.storage import (
-    find_order_by_id_sync,
     find_orders_for_caller_sync,
     mask_phone,
     normalize_caller_number,
     save_complaint_sync,
     save_refund_sync,
+    update_order_record_sync,
 )
 
 
@@ -329,16 +330,19 @@ def can_modify_order(record: dict[str, Any], window_minutes: int, now: datetime 
 def evaluate_cancel_order(
     order_id: str,
     business: dict[str, Any],
+    *,
+    caller_number: str | None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Check whether an order can be cancelled under the policy window."""
+    """Check ownership and cancellation policy window for the active caller's order."""
     policies = business.get("policies") or {}
     window_min = int(policies.get("cancel_window_minutes", 5))
-    rec = find_order_by_id_sync(order_id)
-    if rec is None:
+    owned = find_orders_for_caller_sync(caller_number, order_id=order_id, limit=1)
+    if not owned:
         return {"found": False, "cancelled": False, "message": "Order not found."}
+    rec = owned[0]
     if rec.get("status") == "cancelled":
-        return {"found": True, "cancelled": True, "message": "Order is already cancelled."}
+        return {"found": True, "cancelled": True, "order_id": rec.get("order_id"), "message": "Order is already cancelled."}
     if not can_modify_order(rec, window_min, now=now):
         return {
             "found": True,
@@ -356,6 +360,120 @@ def evaluate_cancel_order(
     }
 
 
+def cancel_order_for_caller_sync(
+    caller_number: str | None,
+    order_id: str,
+    business: dict[str, Any],
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Atomically verify ownership, check policy window, and cancel in one SQLite txn."""
+    policies = business.get("policies") or {}
+    window_min = int(policies.get("cancel_window_minutes", 5))
+    outcome: dict[str, Any] = {"found": False, "cancelled": False, "message": "Order not found."}
+
+    def _cancel_txn(rec: dict[str, Any]) -> dict[str, Any]:
+        nonlocal outcome
+        if rec.get("status") == "cancelled":
+            outcome = {
+                "found": True,
+                "cancelled": True,
+                "order_id": rec.get("order_id"),
+                "message": "Order is already cancelled.",
+            }
+            return rec
+        if not can_modify_order(rec, window_min, now=now):
+            outcome = {
+                "found": True,
+                "cancelled": False,
+                "order_id": rec.get("order_id"),
+                "policy": policies.get("cancel", ""),
+                "message": f"Cannot cancel after {window_min} minutes. I can arrange a callback from the shop.",
+                "needs_callback": True,
+            }
+            return rec
+        updated = {**rec, "status": "cancelled"}
+        outcome = {
+            "found": True,
+            "cancelled": True,
+            "order_id": rec.get("order_id"),
+            "message": f"Order {rec.get('order_id')} cancelled free of charge.",
+        }
+        return updated
+
+    updated_row = update_order_record_sync(order_id, _cancel_txn, caller_number=caller_number)
+    if updated_row is None:
+        return {"found": False, "cancelled": False, "message": "Order not found."}
+    return outcome
+
+
+def update_saved_order_for_caller_sync(
+    caller_number: str | None,
+    order_id: str,
+    changes: str,
+    business: dict[str, Any],
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Atomically verify ownership, enforce change window, and record change in one txn."""
+    policies = business.get("policies") or {}
+    window_min = int(policies.get("order_change_window_minutes", 5))
+    outcome: dict[str, Any] = {"updated": False, "found": False, "message": "Order not found."}
+
+    def _change_txn(rec: dict[str, Any]) -> dict[str, Any]:
+        nonlocal outcome
+        if not can_modify_order(rec, window_min, now=now):
+            outcome = {
+                "updated": False,
+                "found": True,
+                "order_id": rec.get("order_id"),
+                "policy": policies.get("order_change", ""),
+                "message": f"Cannot change order after {window_min} minutes. Call shop or request callback.",
+            }
+            return rec
+        notes = list(rec.get("notes") or [])
+        if changes:
+            notes.append(f"CHANGE: {changes}")
+        updated = {**rec, "notes": notes}
+        outcome = {
+            "updated": True,
+            "found": True,
+            "order_id": rec.get("order_id"),
+            "notes": notes,
+        }
+        return updated
+
+    updated_row = update_order_record_sync(order_id, _change_txn, caller_number=caller_number)
+    if updated_row is None:
+        return {"updated": False, "found": False, "message": "Order not found."}
+    return outcome
+
+
+def append_order_note_for_caller_sync(
+    caller_number: str | None,
+    order_id: str,
+    note: str,
+) -> dict[str, Any]:
+    """Atomically verify ownership and append a customization/allergy note."""
+    clean_note = (note or "").strip()
+    if not clean_note:
+        return {"saved": False, "message": "Note cannot be empty."}
+
+    def _append(rec: dict[str, Any]) -> dict[str, Any]:
+        notes = list(rec.get("notes") or [])
+        notes.append(clean_note)
+        return {**rec, "notes": notes}
+
+    updated = update_order_record_sync(order_id, _append, caller_number=caller_number)
+    if updated is None:
+        return {"saved": False, "found": False, "message": "Order not found."}
+    return {"saved": True, "found": True, "order_id": updated["order_id"], "notes": updated.get("notes", [])}
+
+
+def verify_order_ownership_sync(caller_number: str | None, order_id: str) -> dict[str, Any] | None:
+    """Return the caller's owned order matching `order_id`, else None (fail closed)."""
+    owned = find_orders_for_caller_sync(caller_number, order_id=order_id, limit=1)
+    return owned[0] if owned else None
+
+
 def record_complaint_sync(
     *,
     customer_name: str,
@@ -364,12 +482,25 @@ def record_complaint_sync(
     order_id: str = "",
     business: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Persist complaint to SQLite and return policy guidance."""
+    """Persist complaint to SQLite and return policy guidance.
+
+    General complaints (empty `order_id`) are always accepted. When `order_id`
+    is supplied, ownership is verified against `phone` (the active caller number)
+    before associating the order; foreign and nonexistent IDs return the same
+    generic "Order not found." response.
+    """
+    clean_order_id = (order_id or "").strip()
+    if clean_order_id:
+        owned = verify_order_ownership_sync(phone, clean_order_id)
+        if owned is None:
+            return {"logged": False, "found": False, "message": "Order not found."}
+        clean_order_id = str(owned["order_id"])
+
     entry = save_complaint_sync(
         customer_name=customer_name,
         phone=phone,
         issue=issue,
-        order_id=order_id,
+        order_id=clean_order_id,
     )
     policies = (business or {}).get("policies") or {}
     return {
@@ -389,9 +520,21 @@ def record_refund_sync(
     caller_number: str = "unknown",
     business: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Persist refund request to SQLite and return exact refund policy."""
+    """Persist refund request to SQLite and return exact refund policy.
+
+    General refund requests (empty `order_id`) are allowed. When `order_id` is
+    provided, ownership is verified against `caller_number` before associating
+    it; foreign and nonexistent IDs return the same generic "Order not found."
+    """
+    clean_order_id = (order_id or "").strip()
+    if clean_order_id:
+        owned = verify_order_ownership_sync(caller_number, clean_order_id)
+        if owned is None:
+            return {"logged": False, "found": False, "message": "Order not found."}
+        clean_order_id = str(owned["order_id"])
+
     entry = save_refund_sync(
-        order_id=order_id,
+        order_id=clean_order_id,
         reason=reason,
         caller_number=caller_number,
     )
@@ -400,7 +543,7 @@ def record_refund_sync(
         "logged": True,
         "id": entry.get("id"),
         "timestamp": entry["timestamp"],
-        "order_id": order_id,
+        "order_id": clean_order_id,
         "refund_policy": policies.get("refund", ""),
         "message": "Refund request logged. The owner will call you back within 1 hour.",
     }

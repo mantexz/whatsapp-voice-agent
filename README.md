@@ -41,14 +41,14 @@ Every question is answered strictly from **`knowledge/business.yaml`** + **`pers
 | Customization / allergy note ("No onion, extra spicy") | `save_order_note(order_id, note)` |
 | Order status / ETA ("Mage order eka koheda?") | `get_order_status(order_id?)` — authorized strictly from the active WhatsApp caller number (optional `order_id` selects only among that caller's own orders) |
 | Cancel / Change order | `cancel_order(order_id)` / `update_order(order_id, changes)` — enforces 5-minute policy window |
-| Wrong / missing / cold / late delivery / complaint | Apologise, explain policy, `log_complaint` (`data/complaints.jsonl`), log callback, notify owner if configured |
-| Refund request | Explain `policies.refund`, `request_refund` (`data/refunds.jsonl`), notify owner |
+| Wrong / missing / cold / late delivery / complaint | Apologise, explain policy, `log_complaint` (SQLite `complaints`), log callback, notify owner if configured (verifies order ownership when `order_id` is given) |
+| Refund request | Explain `policies.refund`, `request_refund` (SQLite `refunds`), notify owner (verifies order ownership when `order_id` is given) |
 | Open hours / location | `check_open_status()` + `shop.address` / `opening_hours` |
 | Delivery / service area & fee | `get_delivery_info(area)` |
 | Payment methods | Answers from `payments` section |
 | Offers / promos / loyalty | `get_offer_info()` |
 | FAQ (halal, vegetarian, parking, etc.) | Answers strictly from `faq` section |
-| Ask for a human | `request_human_callback(reason)` (`data/callbacks.jsonl`) — owner calls back in 10 minutes |
+| Ask for a human | `request_human_callback(reason)` (SQLite `callbacks`) — owner calls back in 10 minutes |
 | Anything not in YAML | Says *"Sorry, eka shop eken ahala kiyannam, owner will call you"* and logs callback |
 | Privacy | Never repeats full phone number or full address (last 4 digits only); never shares another customer's data |
 
@@ -190,7 +190,7 @@ Kasun's voice (`en_US-joe-medium`), greeting, humour, and speaking style take ef
 6. **Verify end-to-end:**
    - Confirm the greeting plays immediately without waiting for the LLM.
    - Order an item (e.g., *"two Chicken Fried Rice within town"*), verify the agent reads back the Python-computed total (`3700 LKR`), give your name and address, and say **yes**.
-   - Check `data/orders.jsonl` for the saved record and inspect logs for per-turn `STT`, `LLM`, `TTS`, and end-to-end latency.
+   - Check SQLite (`data/shop.db`, `orders` table) for the saved record and inspect logs for per-turn `STT`, `LLM`, `TTS`, and end-to-end latency.
    - Call a second time while one call is active to confirm `MAX_CONCURRENT_CALLS=1` rejects the extra call.
 
 ---
@@ -214,7 +214,7 @@ Kasun's voice (`en_US-joe-medium`), greeting, humour, and speaking style take ef
 | `BUSINESS_KNOWLEDGE` | `knowledge/business.yaml` | Path to single-source-of-truth business YAML |
 | `MAX_CONCURRENT_CALLS` | `1` | Max simultaneous calls (extras rejected via WA API) |
 | `OMP_NUM_THREADS` / `MKL_NUM_THREADS` | `4` | CPU thread cap for CTranslate2 / ONNX Runtime |
-| `MODELS_DIR` / `DATA_DIR` | `models` / `data` | Directories for downloaded models and runtime JSONL logs |
+| `MODELS_DIR` / `DATA_DIR` | `models` / `data` | Directories for downloaded models and SQLite database (`data/shop.db`) |
 | `HOST` / `PORT` / `LOG_LEVEL` | `0.0.0.0` / `8000` / `INFO` | Server bind address, port, and logging verbosity |
 | `DOMAIN` | `localhost` | Public domain for automatic Caddy HTTPS in Docker |
 | `STUN_URL` / `TURN_*` | Google STUN | ICE servers for WebRTC media |
@@ -270,7 +270,7 @@ knowledge/business.yaml     # Single source of truth for shop details & policies
 utils/personality_manager.py# Persona & knowledge loader/validator/switcher
 utils/order_parser.py       # Deterministic menu matching & order math
 utils/business_tools.py     # Pure-Python business knowledge & order-policy helpers
-utils/storage.py            # JSONL persistence (orders/complaints/refunds/callbacks) + alerts
+utils/storage.py            # SQLite WAL persistence (orders/complaints/refunds/callbacks) + alerts
 static/browser_test.html    # Local SmallWebRTC browser test UI
 scripts/auto-commit.sh      # Helper script to stage, commit, and push updates
 .github/workflows/          # GitHub Actions CI running offline checks on push
@@ -284,7 +284,7 @@ LICENSE, THIRD_PARTY_LICENSES.md, CONTRIBUTING.md
 
 - **Default fallback phrasing:** Some default fallback messages in `prompt.py` and `utils/business_tools.py` use Sri Lankan Singlish (matching the demo shop); adjust them if deploying in another language/region.
 - **Public holidays:** `check_open_status()` automatically checks daily hours and the Friday prayer break, while holiday dates (e.g., Poya Day) are returned as text for the agent to mention.
-- **Order lookup authorization:** `get_order_status()` verifies ownership strictly in SQL using the normalized active WhatsApp caller number (`caller_number_norm`). An optional `order_id` only selects among that caller's own orders — names, phone suffixes, and foreign order IDs never grant access, unusable caller identities fail closed, and missing/unauthorized lookups return the same generic `"Order not found."` response. When a caller has multiple orders and omits `order_id`, only their most recent order is returned.
+- **Order ownership authorization:** ALL existing-order tools (`get_order_status`, `cancel_order`, `update_order` with `order_id`, `save_order_note` with `order_id`, and order-specific `log_complaint` / `request_refund`) verify ownership strictly in SQL using the normalized active WhatsApp caller number (`caller_number_norm`). An `order_id` only selects among that caller's own orders — names, phone suffixes, and foreign order IDs never grant access, unusable caller identities fail closed, mutations verify ownership in the same transaction, and missing/unauthorized lookups return the same generic `"Order not found."` response. When a caller has multiple orders and omits `order_id`, `get_order_status()` returns only their most recent order.
 - **LLM input budget:** Full business context + 13 tool schemas add ~2,400–2,800 input tokens per turn; monitor Groq rate limits (`429`) and TTFT latency.
 - **CI:** [.github/workflows/auto-commit.yml](.github/workflows/auto-commit.yml) runs `python -m py_compile bot.py server.py` and `python test.py --persona --order --business` on every push to `main`.
 
@@ -334,5 +334,5 @@ Every file **must** define all fields (validated strictly at startup):
 - [x] Silero VAD inside Pipecat: `min_volume=0.6`, `stop_secs=0.4`
 - [x] `uvicorn --workers 1` so models and `MAX_CONCURRENT_CALLS` live in one process
 - [x] No GPU/CUDA/torch dependencies installed
-- [x] Groq `429` and timeout handling apologises by voice and logs `data/callbacks.jsonl`
+- [x] Groq `429` and timeout handling apologises by voice and logs a callback in SQLite (`data/shop.db`)
 - [x] Secrets and full phone numbers are never logged

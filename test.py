@@ -50,6 +50,8 @@ from utils.llm_provider import (
     register_adapter,
 )
 from utils.business_tools import (
+    append_order_note_for_caller_sync,
+    cancel_order_for_caller_sync,
     check_open_status,
     check_stock,
     evaluate_cancel_order,
@@ -59,6 +61,7 @@ from utils.business_tools import (
     get_product_detail,
     record_complaint_sync,
     record_refund_sync,
+    update_saved_order_for_caller_sync,
 )
 from utils.observability import (
     get_call_id,
@@ -382,12 +385,65 @@ def test_business() -> str:
             assert get_order_status("+94771234567", order_id="ORD-LEG001", business=business)["found"] is False
             os.environ.pop("DB_PATH", None)
 
-            # Cancel policy: within 5 mins allowed, after 5 mins blocked + callback
-            assert evaluate_cancel_order("ORD-NEW001", business)["cancelled"] is True
-            late_cancel = evaluate_cancel_order("ORD-OLD002", business)
+            # Cancel policy & ownership: caller can cancel own recent order, NOT foreign or late order
+            assert evaluate_cancel_order("ORD-NEW001", business, caller_number="+94771234567")["cancelled"] is True
+            late_cancel = evaluate_cancel_order("ORD-OLD002", business, caller_number="+94779876543")
             assert late_cancel["cancelled"] is False and late_cancel["needs_callback"] is True
 
-            # Complaint & refund persisted in SQLite
+            # Foreign & nonexistent cancel attempts return identical generic response & do NOT mutate
+            cancel_foreign = cancel_order_for_caller_sync("+94771234567", "ORD-OLD002", business)
+            cancel_missing = cancel_order_for_caller_sync("+94771234567", "ORD-NOPE99", business)
+            assert cancel_foreign == cancel_missing == {
+                "found": False,
+                "cancelled": False,
+                "message": "Order not found.",
+            }
+            assert cancel_order_for_caller_sync("unknown", "ORD-NEW001", business) == cancel_missing
+            assert cancel_order_for_caller_sync("+94771234567", "ORD-NEW001", business)["cancelled"] is True
+            assert get_order_status("+94771234567", order_id="ORD-NEW001", business=business)["status"] == "cancelled"
+            assert get_order_status("+94779876543", order_id="ORD-OLD002", business=business)["status"] == "preparing"
+
+            # Existing-order update ownership & 5-min window
+            chg_foreign = update_saved_order_for_caller_sync("+94771234567", "ORD-OLD002", "extra spicy", business)
+            chg_missing = update_saved_order_for_caller_sync("+94771234567", "ORD-NOPE99", "extra spicy", business)
+            assert chg_foreign == chg_missing == {
+                "updated": False,
+                "found": False,
+                "message": "Order not found.",
+            }
+            assert update_saved_order_for_caller_sync(None, "ORD-AMAL01", "no onion", business) == chg_missing
+            chg_late = update_saved_order_for_caller_sync("+94779876543", "ORD-OLD002", "no egg", business)
+            assert chg_late["updated"] is False and chg_late["found"] is True
+            chg_own = update_saved_order_for_caller_sync("+94771234567", "ORD-AMAL01", "no onion", business)
+            assert chg_own["updated"] is True and "CHANGE: no onion" in chg_own["notes"]
+
+            # Order note ownership: foreign & nonexistent IDs must fail (never silently save to active cart)
+            note_foreign = append_order_note_for_caller_sync("+94771234567", "ORD-OLD002", "allergy egg")
+            note_missing = append_order_note_for_caller_sync("+94771234567", "ORD-NOPE99", "allergy egg")
+            assert note_foreign == note_missing == {
+                "saved": False,
+                "found": False,
+                "message": "Order not found.",
+            }
+            assert append_order_note_for_caller_sync("browser-test", "ORD-AMAL01", "no mayo") == note_missing
+            note_own = append_order_note_for_caller_sync("+94771234567", "ORD-AMAL01", "allergy egg")
+            assert note_own["saved"] is True and "allergy egg" in note_own["notes"]
+            assert get_order_status("+94779876543", order_id="ORD-OLD002", business=business)["notes"] == []
+
+            # Complaint & refund ownership: general requests work; foreign order IDs fail identically to nonexistent
+            generic_not_logged = {"logged": False, "found": False, "message": "Order not found."}
+            assert record_complaint_sync(customer_name="Amal", phone="+94771234567", issue="Cold", order_id="ORD-OLD002", business=business) == generic_not_logged
+            assert record_complaint_sync(customer_name="Amal", phone="+94771234567", issue="Cold", order_id="ORD-NOPE99", business=business) == generic_not_logged
+            assert record_refund_sync(order_id="ORD-OLD002", reason="Wrong", caller_number="+94771234567", business=business) == generic_not_logged
+            assert record_refund_sync(order_id="ORD-NOPE99", reason="Wrong", caller_number="+94771234567", business=business) == generic_not_logged
+
+            # General complaint & refund (no order_id) still work
+            general_comp = record_complaint_sync(customer_name="Amal", phone="+94771234567", issue="Phone line issue", business=business)
+            assert general_comp["logged"] is True
+            general_ref = record_refund_sync(order_id="", reason="General question", caller_number="+94771234567", business=business)
+            assert general_ref["logged"] is True
+
+            # Owned complaint & refund still succeed
             comp = record_complaint_sync(
                 customer_name="Amal",
                 phone="+94771234567",
@@ -397,7 +453,7 @@ def test_business() -> str:
             )
             assert comp["logged"] is True and comp["phone_last4"] == "***4567"
             assert "replace OR refund" in comp["policy"]
-            assert len(list_complaints_sync()) == 1
+            assert len(list_complaints_sync()) == 2
 
             ref = record_refund_sync(
                 order_id="ORD-NEW001",
@@ -406,7 +462,7 @@ def test_business() -> str:
                 business=business,
             )
             assert ref["logged"] is True and "24 hours" in ref["refund_policy"]
-            assert len(list_refunds_sync()) == 1
+            assert len(list_refunds_sync()) == 2
         finally:
             if old_data_dir is None:
                 os.environ.pop("DATA_DIR", None)
@@ -477,6 +533,7 @@ def test_failures() -> str:
                 update_order_record_sync(
                     "ORD-CONC01",
                     lambda rec: {**rec, "notes": [*rec["notes"], label]},
+                    caller_number="+94771112222",
                 )
 
             t1 = threading.Thread(target=_add_note, args=("no onion",))

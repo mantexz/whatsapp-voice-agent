@@ -371,22 +371,6 @@ def find_orders_for_caller_sync(
         conn.close()
 
 
-def find_order_by_id_sync(order_id: str) -> dict[str, Any] | None:
-    """Return a single order by exact order ID (for internal order actions)."""
-    target_id = (order_id or "").strip().upper()
-    if not target_id:
-        return None
-    conn = _connect()
-    try:
-        row = conn.execute(
-            "SELECT * FROM orders WHERE UPPER(order_id) = ? LIMIT 1",
-            (target_id,),
-        ).fetchone()
-        return _row_to_order(row) if row is not None else None
-    finally:
-        conn.close()
-
-
 def list_orders_sync(limit: int = 200) -> list[dict[str, Any]]:
     """Return recent orders newest-first."""
     conn = _connect()
@@ -400,27 +384,43 @@ def list_orders_sync(limit: int = 200) -> list[dict[str, Any]]:
         conn.close()
 
 
-def update_order_record_sync(order_id: str, updater: Any) -> dict[str, Any] | None:
-    """Atomically update a single order row inside a BEGIN IMMEDIATE transaction."""
-    target_id = order_id.strip().upper()
+def update_order_record_sync(
+    order_id: str,
+    updater: Any,
+    *,
+    caller_number: str | None,
+) -> dict[str, Any] | None:
+    """Atomically verify caller ownership and update an order in one transaction.
+
+    Fails closed (returns None without querying) when `caller_number` is missing
+    or unusable, or when `order_id` does not belong to that caller.
+    """
+    norm_caller = normalize_caller_number(caller_number)
+    target_id = (order_id or "").strip().upper()
+    if norm_caller is None or not target_id:
+        return None
+
     conn = _connect()
     try:
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
-            "SELECT * FROM orders WHERE UPPER(order_id) = ?",
-            (target_id,),
+            """
+            SELECT * FROM orders
+            WHERE caller_number_norm = ? AND UPPER(order_id) = ?
+            """,
+            (norm_caller, target_id),
         ).fetchone()
         if row is None:
             conn.execute("ROLLBACK")
             return None
 
         updated = updater(_row_to_order(row))
-        conn.execute(
+        cur = conn.execute(
             """
             UPDATE orders
             SET status = ?, notes_json = ?, items_json = ?, delivery_area = ?,
                 delivery_fee = ?, subtotal = ?, total = ?, eta = ?
-            WHERE UPPER(order_id) = ?
+            WHERE caller_number_norm = ? AND UPPER(order_id) = ?
             """,
             (
                 updated.get("status", row["status"]),
@@ -431,9 +431,13 @@ def update_order_record_sync(order_id: str, updater: Any) -> dict[str, Any] | No
                 float(updated.get("subtotal", row["subtotal"]) or 0),
                 float(updated.get("total", row["total"]) or 0),
                 updated.get("eta", row["eta"]),
+                norm_caller,
                 target_id,
             ),
         )
+        if cur.rowcount != 1:
+            conn.execute("ROLLBACK")
+            return None
         conn.execute("COMMIT")
         return updated
     except Exception:
@@ -664,8 +668,18 @@ async def save_order(order: dict[str, Any]) -> dict[str, Any]:
     return await asyncio.to_thread(save_order_sync, order)
 
 
-async def update_order_record(order_id: str, updater: Any) -> dict[str, Any] | None:
-    return await asyncio.to_thread(update_order_record_sync, order_id, updater)
+async def update_order_record(
+    order_id: str,
+    updater: Any,
+    *,
+    caller_number: str | None,
+) -> dict[str, Any] | None:
+    return await asyncio.to_thread(
+        update_order_record_sync,
+        order_id,
+        updater,
+        caller_number=caller_number,
+    )
 
 
 async def save_complaint(
