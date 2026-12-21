@@ -55,7 +55,6 @@ from pipecat.processors.aggregators.llm_response_universal import (
     LLMContextAggregatorPair,
     LLMUserAggregatorParams,
 )
-from pipecat.services.groq.llm import GroqLLMService
 from pipecat.services.llm_service import FunctionCallParams
 from pipecat.services.tts_service import TTSService
 from pipecat.services.whisper.stt import WhisperSTTService
@@ -75,6 +74,14 @@ from utils.business_tools import (
     get_offer_info,
     get_order_status,
     get_product_detail,
+)
+from utils.llm_provider import (
+    DEFAULT_GROQ_MODEL,
+    LLMConfig,
+    MalformedToolArgumentsError,
+    get_adapter,
+    load_llm_config,
+    parse_tool_call_arguments,
 )
 from utils.observability import (
     log_event,
@@ -115,7 +122,6 @@ def _resolve_dir(env_name: str, default: str) -> Path:
 
 MODELS_DIR = _resolve_dir("MODELS_DIR", "models")
 CPU_THREADS = int(os.getenv("OMP_NUM_THREADS", "4"))
-DEFAULT_GROQ_MODEL = "openai/gpt-oss-20b"
 
 
 # ---------------------------------------------------------------------------
@@ -134,6 +140,7 @@ class AppResources:
     piper_voice: Any    # piper_tts.PiperVoice
     stt_language: str
     voice_speed: float
+    llm_config: LLMConfig | None = None
     models_loaded: bool = True
 
     @classmethod
@@ -142,7 +149,7 @@ class AppResources:
         persona_path: str | Path | None = None,
         business_path: str | Path | None = None,
     ) -> "AppResources":
-        """Load persona, business knowledge, Faster-Whisper base, and Piper once."""
+        """Load persona, business knowledge, validate LLM config, Whisper, and Piper once."""
         t0 = time.perf_counter()
 
         # 1. Persona + single-source-of-truth business knowledge + SQLite DB
@@ -153,6 +160,10 @@ class AppResources:
         voice_model_id = get_voice_model(persona)
         stt_language = str(persona["language"]["stt_code"]).strip() or "en"
         voice_speed = float(persona["voice"]["speed"])
+
+        # Validate LLM provider configuration at startup (never logs API keys).
+        llm_config = load_llm_config(validate=True)
+        logger.info("LLM provider validated: %s", llm_config.safe_summary())
 
         # 2. Faster-Whisper (CPU int8, cpu_threads=4)
         from faster_whisper import WhisperModel
@@ -208,6 +219,7 @@ class AppResources:
             piper_voice=piper_voice,
             stt_language=stt_language,
             voice_speed=voice_speed,
+            llm_config=llm_config,
         )
 
 
@@ -400,70 +412,75 @@ class LocalPiperTTSService(TTSService):
         yield TTSStoppedFrame()
 
 
-class ShopGroqLLMService(GroqLLMService):
-    """GroqLLMService configured for openai/gpt-oss-20b with 429/timeout fallback."""
+def create_llm_service(
+    config: LLMConfig,
+    *,
+    caller_number: str = "unknown",
+    persona_id: str = "unknown",
+    apology_text: str = "Sorry, I am having a quick technical problem. Someone will call you back shortly.",
+) -> Any:
+    """Build the configured LLM service through the provider adapter registry."""
+    adapter = get_adapter(config.provider)
 
-    def __init__(
-        self,
-        *,
-        api_key: str,
-        model: str = DEFAULT_GROQ_MODEL,
-        caller_number: str = "unknown",
-        persona_id: str = "unknown",
-        apology_text: str = "Sorry, I am having a quick technical problem. Someone will call you back shortly.",
-        **kwargs: Any,
-    ) -> None:
-        self._caller_number = caller_number
-        self._persona_id = persona_id
-        self._apology_text = apology_text
-
-        settings = GroqLLMService.Settings(
-            model=model,
-            temperature=0.2,
-            max_completion_tokens=300,
-            reasoning_effort="low",
-            # groq==1.7.0 accepts non-typed API params safely inside extra_body.
-            extra={"extra_body": {"include_reasoning": False}},
-        )
-        super().__init__(api_key=api_key, settings=settings, **kwargs)
-
-    async def _handle_llm_failure(self, reason: str) -> None:
-        """Apologise by voice and record a callback request without crashing the call."""
+    async def _handle_llm_failure(service: Any, reason: str, spoken_apology: str, exc: Exception) -> None:
         metrics.inc("llm_failures")
-        log_event(logger, "llm_failure", level=logging.WARNING, reason=reason)
+        log_event(
+            logger,
+            "llm_failure",
+            level=logging.WARNING,
+            provider=config.provider,
+            model=config.model,
+            reason=reason,
+            error_type=type(exc).__name__,
+        )
         try:
             await save_callback_request(
-                caller_number=self._caller_number,
+                caller_number=caller_number,
                 reason=reason,
-                persona_id=self._persona_id,
+                persona_id=persona_id,
             )
-        except Exception as exc:
+        except Exception as storage_exc:
             log_event(
                 logger,
                 "storage_failure",
                 level=logging.ERROR,
                 operation="save_callback_request",
-                error_type=type(exc).__name__,
+                error_type=type(storage_exc).__name__,
             )
-        await self.push_frame(TTSSpeakFrame(self._apology_text))
+        await service.push_frame(TTSSpeakFrame(spoken_apology))
 
-    async def _process_context(self, context: LLMContext) -> None:
-        t0 = time.perf_counter()
-        try:
-            await asyncio.wait_for(super()._process_context(context), timeout=15.0)
-            logger.info("LLM timing (total): %.0f ms", (time.perf_counter() - t0) * 1000.0)
-        except asyncio.TimeoutError:
-            await self._handle_llm_failure("groq_timeout")
-        except Exception as exc:
-            status_code = getattr(exc, "status_code", None)
-            exc_name = type(exc).__name__
-            if status_code == 429 or "RateLimit" in exc_name:
-                await self._handle_llm_failure("groq_rate_limit_429")
-            elif "Timeout" in exc_name:
-                await self._handle_llm_failure("groq_timeout")
-            else:
-                logger.exception("Unexpected Groq LLM error (%s)", exc_name)
-                await self._handle_llm_failure(f"groq_error_{exc_name}")
+    return adapter.build_service(
+        config,
+        caller_number=caller_number,
+        persona_id=persona_id,
+        apology_text=apology_text,
+        on_failure=_handle_llm_failure,
+    )
+
+
+def ShopGroqLLMService(
+    *,
+    api_key: str,
+    model: str = DEFAULT_GROQ_MODEL,
+    caller_number: str = "unknown",
+    persona_id: str = "unknown",
+    apology_text: str = "Sorry, I am having a quick technical problem. Someone will call you back shortly.",
+) -> Any:
+    """Backward-compatible factory retaining the original Groq helper signature."""
+    cfg = load_llm_config(
+        env={
+            "LLM_PROVIDER": "groq",
+            "GROQ_API_KEY": api_key,
+            "GROQ_MODEL": model,
+        },
+        validate=True,
+    )
+    return create_llm_service(
+        cfg,
+        caller_number=caller_number,
+        persona_id=persona_id,
+        apology_text=apology_text,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -728,7 +745,7 @@ def _build_tool_definitions() -> list[dict[str, Any]]:
 
 
 def _register_order_tools(
-    llm: GroqLLMService,
+    llm: Any,
     *,
     persona: dict[str, Any],
     business: dict[str, Any],
@@ -1017,12 +1034,26 @@ def _register_order_tools(
             t0 = time.perf_counter()
             metrics.inc("tool_calls")
             try:
+                normalized_args = parse_tool_call_arguments(params.arguments)
+                params.arguments = normalized_args
                 await handler(params)
                 log_event(
                     logger,
                     "tool_called",
                     tool=tool_name,
                     duration_ms=round((time.perf_counter() - t0) * 1000.0),
+                )
+            except MalformedToolArgumentsError as exc:
+                metrics.inc("tool_failures")
+                log_event(
+                    logger,
+                    "tool_malformed_args",
+                    level=logging.WARNING,
+                    tool=tool_name,
+                    error_type=type(exc).__name__,
+                )
+                await params.result_callback(
+                    {"error": "Invalid tool arguments. Please try again with valid JSON fields."}
                 )
             except Exception as exc:
                 metrics.inc("tool_failures")
@@ -1068,9 +1099,7 @@ async def run_bot(
     call_id: str | None = None,
 ) -> None:
     """Run one voice call pipeline over a SmallWebRTCConnection with full call observability."""
-    groq_api_key = os.getenv("GROQ_API_KEY", "").strip()
-    if not groq_api_key:
-        raise RuntimeError("GROQ_API_KEY is not set in the environment.")
+    llm_config = resources.llm_config or load_llm_config(validate=True)
 
     active_call_id = call_id or new_call_id()
     call_token = set_call_id(active_call_id)
@@ -1079,8 +1108,14 @@ async def run_bot(
     metrics.inc("calls_started")
 
     persona = resources.persona
-    groq_model = os.getenv("GROQ_MODEL", DEFAULT_GROQ_MODEL).strip() or DEFAULT_GROQ_MODEL
-    log_event(logger, "call_started", persona_id=persona["persona_id"], voice=resources.voice_model_id)
+    log_event(
+        logger,
+        "call_started",
+        persona_id=persona["persona_id"],
+        voice=resources.voice_model_id,
+        llm_provider=llm_config.provider,
+        llm_model=llm_config.model,
+    )
 
     order_state = OrderState(delivery_area=str(persona["delivery"]["free_area"]))
 
@@ -1109,9 +1144,8 @@ async def run_bot(
         )
 
         apology_script = format_script(persona["scripts"]["human_transfer"], persona)
-        llm = ShopGroqLLMService(
-            api_key=groq_api_key,
-            model=groq_model,
+        llm = create_llm_service(
+            llm_config,
             caller_number=caller_number,
             persona_id=persona["persona_id"],
             apology_text=apology_script,

@@ -38,6 +38,7 @@ from pipecat.transports.whatsapp.api import WhatsAppApi, WhatsAppConnectCall, Wh
 from pipecat.transports.whatsapp.client import WhatsAppClient
 
 from bot import AppResources, run_bot
+from utils.llm_provider import LLMConfigError, get_adapter, load_llm_config
 from utils.observability import CallContextFilter, log_event, metrics, new_call_id
 from utils.storage import check_db_health, mark_webhook_processed
 
@@ -240,9 +241,12 @@ def evaluate_readiness(
     db_detail: str,
     active_calls: int,
     max_calls: int,
-    groq_key_present: bool,
+    llm_configured: bool,
+    llm_provider: str = "groq",
+    llm_model: str | None = None,
+    llm_error: str | None = None,
     whatsapp_configured: bool,
-    remote_groq_status: str = "skipped",
+    remote_llm_status: str = "skipped",
 ) -> tuple[bool, dict[str, Any]]:
     """Compute readiness payload independently from liveness (testable offline)."""
     issues: list[str] = []
@@ -250,10 +254,10 @@ def evaluate_readiness(
         issues.append("models_not_loaded")
     if not db_ok:
         issues.append(f"db_error:{db_detail}")
-    if not groq_key_present:
-        issues.append("missing_groq_api_key")
-    if remote_groq_status.startswith("error:"):
-        issues.append(f"groq_unreachable:{remote_groq_status}")
+    if not llm_configured:
+        issues.append(f"llm_config_error:{llm_error or 'missing_config'}")
+    if remote_llm_status.startswith("error:"):
+        issues.append(f"llm_unreachable:{remote_llm_status}")
 
     ready = len(issues) == 0
     payload = {
@@ -263,8 +267,10 @@ def evaluate_readiness(
         "dependencies": {
             "models_loaded": resources_loaded,
             "database": db_detail,
-            "groq_api_key": groq_key_present,
-            "groq_remote": remote_groq_status,
+            "llm_provider": llm_provider,
+            "llm_model": llm_model,
+            "llm_configured": llm_configured,
+            "llm_remote": remote_llm_status,
             "whatsapp_configured": whatsapp_configured,
         },
         "capacity": {
@@ -277,8 +283,8 @@ def evaluate_readiness(
     return ready, payload
 
 
-async def _check_remote_groq_cached() -> str:
-    """Optionally probe Groq `/models` endpoint (cached for 30s) when enabled."""
+async def _check_remote_llm_cached() -> str:
+    """Optionally probe active LLM provider's `/models` URL (cached 30s) when enabled."""
     import time
 
     if not READINESS_CHECK_REMOTE:
@@ -287,13 +293,20 @@ async def _check_remote_groq_cached() -> str:
     if _REMOTE_CHECK_CACHE["ok"] is not None and (now - _REMOTE_CHECK_CACHE["checked_at"]) < 30.0:
         return str(_REMOTE_CHECK_CACHE["detail"])
 
-    api_key = os.getenv("GROQ_API_KEY", "").strip()
-    if not api_key or http_session is None:
+    if http_session is None:
         return "skipped"
     try:
+        llm_cfg = (resources.llm_config if resources and resources.llm_config else load_llm_config(validate=True))
+        probe_url = get_adapter(llm_cfg.provider).probe_url(llm_cfg)
+    except LLMConfigError:
+        return "skipped"
+    if not probe_url:
+        return "skipped"
+
+    try:
         async with http_session.get(
-            "https://api.groq.com/openai/v1/models",
-            headers={"Authorization": f"Bearer {api_key}"},
+            probe_url,
+            headers={"Authorization": f"Bearer {llm_cfg.api_key}"},
             timeout=aiohttp.ClientTimeout(total=3),
         ) as resp:
             ok = 200 <= resp.status < 300
@@ -338,10 +351,22 @@ async def health() -> dict[str, Any]:
 
 @app.get("/ready")
 async def readiness():
-    """Readiness probe — checks models, SQLite, config, optional Groq reachability, and capacity."""
+    """Readiness probe — checks models, SQLite, LLM provider config, optional reachability, and capacity."""
     db_ok, db_detail = await asyncio.to_thread(check_db_health)
-    remote_groq = await _check_remote_groq_cached()
-    groq_key_present = bool(os.getenv("GROQ_API_KEY", "").strip())
+    remote_llm = await _check_remote_llm_cached()
+
+    llm_configured = False
+    llm_provider = os.getenv("LLM_PROVIDER", "groq").strip().lower() or "groq"
+    llm_model: str | None = None
+    llm_error: str | None = None
+    try:
+        cfg = resources.llm_config if resources and resources.llm_config else load_llm_config(validate=True)
+        llm_configured = True
+        llm_provider = cfg.provider
+        llm_model = cfg.model
+    except LLMConfigError as exc:
+        llm_error = type(exc).__name__
+
     wa_configured = whatsapp_client is not None and whatsapp_api is not None
 
     ready, body = evaluate_readiness(
@@ -350,9 +375,12 @@ async def readiness():
         db_detail=db_detail,
         active_calls=call_manager.active_count,
         max_calls=call_manager.max_calls,
-        groq_key_present=groq_key_present,
+        llm_configured=llm_configured,
+        llm_provider=llm_provider,
+        llm_model=llm_model,
+        llm_error=llm_error,
         whatsapp_configured=wa_configured,
-        remote_groq_status=remote_groq,
+        remote_llm_status=remote_llm,
     )
     return JSONResponse(body, status_code=200 if ready else 503)
 

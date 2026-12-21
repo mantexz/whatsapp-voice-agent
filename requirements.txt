@@ -6,7 +6,8 @@
 #   webrtc  -> SmallWebRTCTransport (aiortc) + WhatsAppClient media bridge
 #   silero  -> Silero VAD inside Pipecat (uses CPU onnxruntime)
 #   whisper -> Faster-Whisper local STT
-#   groq    -> Groq API LLM service
+#   groq    -> Default Groq API LLM service (OpenAI SDK >=1.74 is already a core
+#              pipecat-ai dependency for OpenAI-compatible providers)
 #   piper   -> Piper local TTS service
 pipecat-ai[webrtc,silero,whisper,groq,piper]==1.17.0
 

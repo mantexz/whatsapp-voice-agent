@@ -13,7 +13,7 @@ Nothing about any specific business, town, country, or currency is hard-coded in
 - **Transport:** Pipecat `WhatsAppClient` + `SmallWebRTCTransport` (direct to Meta WhatsApp Business Cloud API Calling — no LiveKit)
 - **VAD:** Silero VAD inside Pipecat (`min_volume=0.6`, `stop_secs=0.4`)
 - **STT:** Faster-Whisper `base` local, CPU `int8`, `cpu_threads=4`, `beam_size=2`, `vad_filter=True`
-- **LLM:** Groq API `openai/gpt-oss-20b` (`temperature=0.2`, `reasoning_effort="low"`, `include_reasoning=False`, `max_completion_tokens=300`)
+- **LLM:** Provider-agnostic adapter layer ([utils/llm_provider.py](utils/llm_provider.py)) — defaults to **Groq** `openai/gpt-oss-20b` (`temperature=0.2`, `reasoning_effort="low"`, `include_reasoning=False`, `max_completion_tokens=300`), and supports any **OpenAI-compatible** streaming + tool-calling API or custom native adapter.
 - **TTS:** Piper local (`piper-tts` / `OHF-Voice/piper1-gpl`), CPU ONNX
 - **Pipeline:** `transport.input() -> STT -> user context aggregator -> LLM -> TTS -> transport.output() -> assistant context aggregator` (interruptions enabled)
 - **Target latency (end of speech to first audio):** `1.2 – 1.9 s` (every turn logs STT, LLM, TTS, and end-to-end timings)
@@ -95,7 +95,7 @@ Every business owner running their own copy is responsible for:
    ```bash
    # Fast offline checks (no models or API key required):
    python -m py_compile bot.py server.py
-   python test.py --persona --order --business --failures
+   python test.py --persona --order --business --llm --failures
 
    # Full suite (includes local TTS, STT, and Groq API):
    python test.py
@@ -229,6 +229,23 @@ All 7 sections are validated at startup (generic field names work for any shop t
 - `faq`: list of `{q, a}` entries
 
 > Keep item names, prices, and delivery fees synchronized between `personas/active_persona.yaml` and `knowledge/business.yaml`.
+
+### LLM Provider Configuration (Provider-Agnostic)
+
+The call pipeline and 13 business tools do not depend on a single LLM vendor. Configure providers in `.env` (existing `GROQ_API_KEY` / `GROQ_MODEL` remain fully supported as defaults):
+
+| Provider Mode | `.env` Settings | Notes |
+| --- | --- | --- |
+| **Groq (default)** | `LLM_PROVIDER=groq` (or omit), `GROQ_API_KEY=...`, `GROQ_MODEL=openai/gpt-oss-20b` | Preserves `reasoning_effort="low"` and `include_reasoning=False` |
+| **OpenAI** | `LLM_PROVIDER=openai_compatible`, `LLM_BASE_URL=https://api.openai.com/v1`, `LLM_API_KEY=sk-...`, `LLM_MODEL=gpt-4o-mini` | Uses Pipecat's built-in `OpenAILLMService` |
+| **OpenRouter** | `LLM_PROVIDER=openai_compatible`, `LLM_BASE_URL=https://openrouter.ai/api/v1`, `LLM_API_KEY=sk-or-...`, `LLM_MODEL=openai/gpt-4.1-mini` | Choose a model supporting streaming tool calls |
+| **Local Ollama / vLLM** | `LLM_PROVIDER=openai_compatible`, `LLM_BASE_URL=http://127.0.0.1:11434/v1`, `LLM_API_KEY=ollama`, `LLM_MODEL=qwen2.5:7b-instruct` | Requires a tool-capable chat model |
+| **Custom native adapter** | Subclass `LLMProviderAdapter` and call `register_adapter(...)` in [utils/llm_provider.py](utils/llm_provider.py) | Zero changes to `bot.py` pipeline or business tools |
+
+**Tool-calling & streaming requirements:**
+- Startup validation refuses `LLM_SUPPORTS_TOOLS=false`, `LLM_SUPPORTS_STREAMING=false`, missing `LLM_BASE_URL`/key/model, or known non-tool models (e.g., `whisper-*`, `embed*`, `tts-*`, `llama-guard*`).
+- Smaller open-weight models and some gateways occasionally return double-encoded JSON, markdown-fenced JSON, or unparseable tool arguments. `parse_tool_call_arguments()` normalizes valid encodings and rejects malformed JSON safely without executing corrupted calls.
+- Reasoning models (like `openai/gpt-oss-20b`) need sufficient `LLM_MAX_COMPLETION_TOKENS` (default `300`) so reasoning tokens do not exhaust the reply budget.
 
 ### Health Endpoints
 - **`GET /health` (liveness):** Returns HTTP `200 {"status": "ok"}` while the server process is alive (used by Docker `HEALTHCHECK` so a transient API blip doesn't drop an active call).

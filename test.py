@@ -28,6 +28,7 @@ import time
 import wave
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from dotenv import load_dotenv
@@ -35,6 +36,19 @@ from dotenv import load_dotenv
 load_dotenv(override=False)
 
 from prompt import build_system_prompt
+from utils.llm_provider import (
+    DEFAULT_GROQ_BASE_URL,
+    DEFAULT_GROQ_MODEL,
+    LLMConfig,
+    LLMConfigError,
+    LLMProviderAdapter,
+    MalformedToolArgumentsError,
+    extract_stream_text,
+    get_adapter,
+    load_llm_config,
+    parse_tool_call_arguments,
+    register_adapter,
+)
 from utils.business_tools import (
     check_open_status,
     check_stock,
@@ -507,7 +521,143 @@ def test_failures() -> str:
 
 
 # ---------------------------------------------------------------------------
-# 4. Local Piper TTS test
+# 5. Provider-agnostic LLM adapter offline tests (no keys or network needed)
+# ---------------------------------------------------------------------------
+
+def test_llm() -> str:
+    # 1. Backward compatibility with existing GROQ_* variables (no LLM_* set)
+    groq_cfg = load_llm_config(env={"GROQ_API_KEY": "gsk_test_123", "GROQ_MODEL": "openai/gpt-oss-20b"})
+    assert groq_cfg.provider == "groq"
+    assert groq_cfg.model == DEFAULT_GROQ_MODEL
+    assert groq_cfg.base_url == DEFAULT_GROQ_BASE_URL
+    assert groq_cfg.reasoning_effort == "low"
+    assert groq_cfg.include_reasoning is False
+    # Secret must never appear in repr() or safe_summary()
+    assert "gsk_test_123" not in repr(groq_cfg)
+    assert "gsk_test_123" not in str(groq_cfg.safe_summary())
+    assert groq_cfg.safe_summary()["api_key_configured"] is True
+
+    # 2. LLM_* variables override GROQ_* defaults
+    override_cfg = load_llm_config(
+        env={
+            "GROQ_API_KEY": "gsk_old",
+            "LLM_API_KEY": "gsk_new",
+            "LLM_MODEL": "llama-3.3-70b-versatile",
+        }
+    )
+    assert override_cfg.api_key == "gsk_new"
+    assert override_cfg.model == "llama-3.3-70b-versatile"
+    assert override_cfg.reasoning_effort is None  # not forced for non-gpt-oss models
+
+    # 3. OpenAI-compatible provider & aliases
+    for alias in ("openai_compatible", "openai", "openai-compatible", "compatible"):
+        oai_cfg = load_llm_config(
+            env={
+                "LLM_PROVIDER": alias,
+                "LLM_BASE_URL": "https://api.example.com/v1",
+                "LLM_API_KEY": "sk_test",
+                "LLM_MODEL": "gpt-4o-mini",
+            }
+        )
+        assert oai_cfg.provider == "openai_compatible"
+        assert get_adapter(oai_cfg.provider).probe_url(oai_cfg) == "https://api.example.com/v1/models"
+
+    # 4. Missing/invalid configuration and tool/streaming capability checks
+    bad_envs = [
+        {},  # missing Groq API key
+        {"LLM_PROVIDER": "unknown_vendor", "LLM_API_KEY": "k", "LLM_MODEL": "m"},
+        {"LLM_PROVIDER": "openai_compatible", "LLM_API_KEY": "k", "LLM_MODEL": "m"},  # missing base_url
+        {"LLM_PROVIDER": "openai_compatible", "LLM_BASE_URL": "not-a-url", "LLM_API_KEY": "k", "LLM_MODEL": "m"},
+        {"LLM_PROVIDER": "openai_compatible", "LLM_BASE_URL": "https://x/v1", "LLM_MODEL": "m"},  # missing key
+        {"LLM_PROVIDER": "openai_compatible", "LLM_BASE_URL": "https://x/v1", "LLM_API_KEY": "k"},  # missing model
+        {"GROQ_API_KEY": "k", "LLM_SUPPORTS_TOOLS": "false"},
+        {"GROQ_API_KEY": "k", "LLM_SUPPORTS_STREAMING": "false"},
+        {"GROQ_API_KEY": "k", "LLM_MODEL": "whisper-large-v3"},  # non-tool-capable model
+        {"LLM_PROVIDER": "openai_compatible", "LLM_BASE_URL": "https://x/v1", "LLM_API_KEY": "k", "LLM_MODEL": "text-embedding-3-small"},
+        {"GROQ_API_KEY": "k", "LLM_TEMPERATURE": "3.5"},
+        {"GROQ_API_KEY": "k", "LLM_MAX_COMPLETION_TOKENS": "10"},
+    ]
+    for bad in bad_envs:
+        try:
+            load_llm_config(env=bad, validate=True)
+            raise AssertionError(f"Expected LLMConfigError for env={list(bad.keys())}")
+        except LLMConfigError:
+            pass
+
+    # 5. Tool-call argument parsing (valid shapes)
+    assert parse_tool_call_arguments(None) == {}
+    assert parse_tool_call_arguments("") == {}
+    assert parse_tool_call_arguments({"name": "Chicken Kottu", "qty": 2}) == {"name": "Chicken Kottu", "qty": 2}
+    assert parse_tool_call_arguments('{"product_name": "Chicken Burger"}') == {"product_name": "Chicken Burger"}
+    assert parse_tool_call_arguments('"{\\"area\\": \\"Ingiriya\\"}"') == {"area": "Ingiriya"}
+    assert parse_tool_call_arguments('```json\n{"reason": "late"}\n```') == {"reason": "late"}
+
+    # 6. Malformed tool arguments must fail loudly
+    for bad_args in ("{broken json", "[1, 2, 3]", '"not-json-object"', 42):
+        try:
+            parse_tool_call_arguments(bad_args)
+            raise AssertionError(f"Expected MalformedToolArgumentsError for {bad_args!r}")
+        except MalformedToolArgumentsError:
+            pass
+
+    # 7. Streaming text extraction (dict SSE chunks, object chunks, reasoning excluded)
+    assert extract_stream_text({"choices": [{"delta": {"content": "Hello "}}]}) == "Hello "
+    assert extract_stream_text({"choices": [{"delta": {"reasoning": "thinking..."}}]}) == ""
+    obj_chunk = SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="world!"))])
+    assert extract_stream_text(obj_chunk) == "world!"
+    assert extract_stream_text({"choices": []}) == ""
+    assert extract_stream_text(None) == ""
+
+    # 8. Error classification across provider failure modes
+    oai_adapter = get_adapter("openai_compatible")
+    rate_err = type("RateLimitError", (Exception,), {"status_code": 429})("too many requests")
+    auth_err = type("AuthenticationError", (Exception,), {"status_code": 401})("bad key")
+    tool_err = type("BadRequestError", (Exception,), {"status_code": 400})("tools are not supported")
+    assert oai_adapter.classify_error(rate_err) == "openai_compatible_rate_limit_429"
+    assert oai_adapter.classify_error(auth_err) == "openai_compatible_auth_error"
+    assert oai_adapter.classify_error(tool_err) == "openai_compatible_tool_unsupported"
+    assert oai_adapter.classify_error(TimeoutError("timed out")) == "openai_compatible_timeout"
+    assert oai_adapter.classify_error(ConnectionError("reset")) == "openai_compatible_connection_error"
+    assert oai_adapter.classify_error(RuntimeError("boom")) == "openai_compatible_error_RuntimeError"
+
+    # 9. Custom native adapter registration (zero pipeline changes needed)
+    class _DummyNativeAdapter(LLMProviderAdapter):
+        name = "dummy_native_test"
+
+        def validate_config(self, config: LLMConfig) -> None:
+            if not config.api_key:
+                raise LLMConfigError("missing key")
+
+        def probe_url(self, config: LLMConfig) -> str | None:
+            return None
+
+        def build_service(self, config, *, caller_number, persona_id, apology_text, on_failure):
+            return SimpleNamespace(provider=self.name, model=config.model)
+
+    register_adapter(_DummyNativeAdapter())
+    native_cfg = load_llm_config(
+        env={"LLM_PROVIDER": "dummy_native_test", "LLM_API_KEY": "k_native", "LLM_MODEL": "native-v1"}
+    )
+    assert get_adapter(native_cfg.provider).probe_url(native_cfg) is None
+    built = get_adapter(native_cfg.provider).build_service(
+        native_cfg,
+        caller_number="unknown",
+        persona_id="test",
+        apology_text="sorry",
+        on_failure=None,
+    )
+    assert built.provider == "dummy_native_test" and built.model == "native-v1"
+
+    _print_result(
+        "llm",
+        "PASS",
+        "Groq compat, LLM_* override, openai_compatible, validation, tool-arg parsing, streaming, errors, native adapter OK",
+    )
+    return "PASS"
+
+
+# ---------------------------------------------------------------------------
+# 6. Local Piper TTS test
 # ---------------------------------------------------------------------------
 
 def _synthesize_sample_wav(out_path: Path) -> tuple[bool, str]:
@@ -641,6 +791,7 @@ def main() -> int:
     parser.add_argument("--order", "--orders", dest="orders", action="store_true")
     parser.add_argument("--business", action="store_true")
     parser.add_argument("--failures", action="store_true")
+    parser.add_argument("--llm", action="store_true")
     parser.add_argument("--stt", action="store_true")
     parser.add_argument("--tts", action="store_true")
     parser.add_argument("--groq", action="store_true")
@@ -653,7 +804,7 @@ def main() -> int:
         run_browser_mode(host=args.host, port=args.port)
         return 0
 
-    selected = any([args.persona, args.orders, args.business, args.failures, args.stt, args.tts, args.groq])
+    selected = any([args.persona, args.orders, args.business, args.failures, args.llm, args.stt, args.tts, args.groq])
     tests = []
     if not selected or args.persona:
         tests.append(("persona", test_persona))
@@ -663,6 +814,8 @@ def main() -> int:
         tests.append(("business", test_business))
     if not selected or args.failures:
         tests.append(("failures", test_failures))
+    if not selected or args.llm:
+        tests.append(("llm", test_llm))
     if not selected or args.tts:
         tests.append(("tts", test_tts))
     if not selected or args.stt:
