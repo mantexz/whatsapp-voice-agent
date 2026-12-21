@@ -13,6 +13,9 @@
 <body>
   <h1>voice-shop-agent Browser Call Test</h1>
   <p>Test your active persona locally with your microphone and speakers — no WhatsApp account needed.</p>
+  <label for="tokenInput">Access token (required if <code>BROWSER_ACCESS_TOKEN</code> is set): </label>
+  <input id="tokenInput" type="password" placeholder="Optional on localhost" style="padding:6px;width:240px;margin-bottom:10px;" />
+  <br />
   <button id="startBtn">Start Call</button>
   <button id="stopBtn" disabled>Hang Up</button>
   <audio id="remoteAudio" autoplay playsinline></audio>
@@ -49,9 +52,15 @@
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
 
+        const token = document.getElementById("tokenInput").value.trim()
+          || new URLSearchParams(window.location.search).get("token")
+          || "";
+        const headers = { "Content-Type": "application/json" };
+        if (token) headers["X-Browser-Token"] = token;
+
         const resp = await fetch("/api/offer", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers,
           body: JSON.stringify({ sdp: pc.localDescription.sdp, type: pc.localDescription.type }),
         });
         if (!resp.ok) throw new Error("Offer failed: HTTP " + resp.status);

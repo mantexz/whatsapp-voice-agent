@@ -3,9 +3,12 @@
 .env.*
 !.env.example
 
-# Runtime data (orders, complaints, refunds, callback requests, logs)
+# Runtime data (SQLite DB, legacy JSONL logs, backups)
 data/
 data/*.jsonl
+*.db
+*.db-wal
+*.db-shm
 *.jsonl
 *.log
 *.wav

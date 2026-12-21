@@ -13,7 +13,12 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from utils.order_parser import match_menu_item
-from utils.storage import append_jsonl_sync, mask_phone, read_jsonl_sync
+from utils.storage import (
+    list_orders_sync,
+    mask_phone,
+    save_complaint_sync,
+    save_refund_sync,
+)
 
 
 def _normalize(text: str) -> str:
@@ -252,8 +257,8 @@ def _find_matching_order(phone_or_name: str) -> dict[str, Any] | None:
     norm_q = _normalize(query)
     digits_q = "".join(ch for ch in query if ch.isdigit())
 
-    records = read_jsonl_sync("orders.jsonl")
-    for rec in reversed(records):
+    records = list_orders_sync(limit=200)
+    for rec in records:
         oid = str(rec.get("order_id", "")).strip().upper()
         if oid and oid == query.upper():
             return rec
@@ -344,20 +349,17 @@ def record_complaint_sync(
     order_id: str = "",
     business: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Persist complaint to data/complaints.jsonl and return policy guidance."""
-    entry = append_jsonl_sync(
-        "complaints.jsonl",
-        {
-            "customer_name": customer_name or "unknown",
-            "phone": phone or "unknown",
-            "issue": issue,
-            "order_id": order_id or "",
-            "status": "open",
-        },
+    """Persist complaint to SQLite and return policy guidance."""
+    entry = save_complaint_sync(
+        customer_name=customer_name,
+        phone=phone,
+        issue=issue,
+        order_id=order_id,
     )
     policies = (business or {}).get("policies") or {}
     return {
         "logged": True,
+        "id": entry.get("id"),
         "timestamp": entry["timestamp"],
         "policy": policies.get("complaint", ""),
         "late_delivery_policy": policies.get("late_delivery", ""),
@@ -372,19 +374,16 @@ def record_refund_sync(
     caller_number: str = "unknown",
     business: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Persist refund request to data/refunds.jsonl and return exact refund policy."""
-    entry = append_jsonl_sync(
-        "refunds.jsonl",
-        {
-            "order_id": order_id or "unknown",
-            "reason": reason,
-            "caller_number": caller_number or "unknown",
-            "status": "pending_review",
-        },
+    """Persist refund request to SQLite and return exact refund policy."""
+    entry = save_refund_sync(
+        order_id=order_id,
+        reason=reason,
+        caller_number=caller_number,
     )
     policies = (business or {}).get("policies") or {}
     return {
         "logged": True,
+        "id": entry.get("id"),
         "timestamp": entry["timestamp"],
         "order_id": order_id,
         "refund_policy": policies.get("refund", ""),

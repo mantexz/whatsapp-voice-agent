@@ -24,5 +24,5 @@ jobs:
       - name: Compile bot.py and server.py
         run: python -m py_compile bot.py server.py
 
-      - name: Run persona, order, and business tests
-        run: python test.py --persona --order --business
+      - name: Run persona, order, business, and failure-path tests
+        run: python test.py --persona --order --business --failures

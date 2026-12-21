@@ -76,6 +76,13 @@ from utils.business_tools import (
     get_order_status,
     get_product_detail,
 )
+from utils.observability import (
+    log_event,
+    metrics,
+    new_call_id,
+    reset_call_id,
+    set_call_id,
+)
 from utils.order_parser import calculate_order
 from utils.personality_manager import (
     format_script,
@@ -84,6 +91,7 @@ from utils.personality_manager import (
     load_persona,
 )
 from utils.storage import (
+    init_db,
     mask_phone,
     notify_owner_text,
     notify_owner_whatsapp,
@@ -137,9 +145,10 @@ class AppResources:
         """Load persona, business knowledge, Faster-Whisper base, and Piper once."""
         t0 = time.perf_counter()
 
-        # 1. Persona + single-source-of-truth business knowledge
+        # 1. Persona + single-source-of-truth business knowledge + SQLite DB
         persona = load_persona(persona_path)
         business = load_business_knowledge(business_path)
+        init_db()
         system_prompt = build_system_prompt(persona, business)
         voice_model_id = get_voice_model(persona)
         stt_language = str(persona["language"]["stt_code"]).strip() or "en"
@@ -420,12 +429,22 @@ class ShopGroqLLMService(GroqLLMService):
 
     async def _handle_llm_failure(self, reason: str) -> None:
         """Apologise by voice and record a callback request without crashing the call."""
-        logger.warning("Groq LLM failure (%s) for caller %s", reason, mask_phone(self._caller_number))
-        await save_callback_request(
-            caller_number=self._caller_number,
-            reason=reason,
-            persona_id=self._persona_id,
-        )
+        metrics.inc("llm_failures")
+        log_event(logger, "llm_failure", level=logging.WARNING, reason=reason)
+        try:
+            await save_callback_request(
+                caller_number=self._caller_number,
+                reason=reason,
+                persona_id=self._persona_id,
+            )
+        except Exception as exc:
+            log_event(
+                logger,
+                "storage_failure",
+                level=logging.ERROR,
+                operation="save_callback_request",
+                error_type=type(exc).__name__,
+            )
         await self.push_frame(TTSSpeakFrame(self._apology_text))
 
     async def _process_context(self, context: LLMContext) -> None:
@@ -474,19 +493,16 @@ class TurnLatencyObserver(BaseObserver):
             self._first_audio_logged = False
         elif isinstance(frame, TranscriptionFrame) and self._speech_stopped_at and self._stt_done_at is None:
             self._stt_done_at = now
-            logger.info("Turn STT done: %.0f ms after end of speech", (now - self._speech_stopped_at) * 1000.0)
+            log_event(logger, "turn_stt", ms=round((now - self._speech_stopped_at) * 1000.0))
         elif isinstance(frame, (LLMFullResponseStartFrame, LLMTextFrame)) and self._speech_stopped_at and self._llm_started_at is None:
             self._llm_started_at = now
-            logger.info("Turn LLM first token: %.0f ms after end of speech", (now - self._speech_stopped_at) * 1000.0)
+            log_event(logger, "turn_llm_ttft", ms=round((now - self._speech_stopped_at) * 1000.0))
         elif isinstance(frame, TTSStartedFrame) and self._speech_stopped_at and self._tts_started_at is None:
             self._tts_started_at = now
         elif isinstance(frame, TTSAudioRawFrame) and self._speech_stopped_at and not self._first_audio_logged:
             self._first_audio_logged = True
-            total_ms = (now - self._speech_stopped_at) * 1000.0
-            logger.info(
-                "Turn end-to-end (end of speech -> first audio): %.0f ms (target: 1200-1900 ms)",
-                total_ms,
-            )
+            total_ms = round((now - self._speech_stopped_at) * 1000.0)
+            log_event(logger, "turn_e2e", ms=total_ms, target_ms="1200-1900")
 
 
 # ---------------------------------------------------------------------------
@@ -996,19 +1012,47 @@ def _register_order_tools(
             )
         await params.result_callback(detail)
 
-    llm.register_function("update_order", handle_update_order)
-    llm.register_function("confirm_order", handle_confirm_order)
-    llm.register_function("get_order_status", handle_get_order_status)
-    llm.register_function("cancel_order", handle_cancel_order)
-    llm.register_function("check_stock", handle_check_stock)
-    llm.register_function("check_open_status", handle_check_open_status)
-    llm.register_function("get_delivery_info", handle_get_delivery_info)
-    llm.register_function("get_offer_info", handle_get_offer_info)
-    llm.register_function("log_complaint", handle_log_complaint)
-    llm.register_function("request_refund", handle_request_refund)
-    llm.register_function("request_human_callback", handle_human_callback)
-    llm.register_function("save_order_note", handle_save_order_note)
-    llm.register_function("get_product_detail", handle_get_product_detail)
+    def _instrument(tool_name: str, handler: Any) -> Any:
+        async def _wrapped(params: FunctionCallParams) -> None:
+            t0 = time.perf_counter()
+            metrics.inc("tool_calls")
+            try:
+                await handler(params)
+                log_event(
+                    logger,
+                    "tool_called",
+                    tool=tool_name,
+                    duration_ms=round((time.perf_counter() - t0) * 1000.0),
+                )
+            except Exception as exc:
+                metrics.inc("tool_failures")
+                log_event(
+                    logger,
+                    "tool_failed",
+                    level=logging.ERROR,
+                    tool=tool_name,
+                    duration_ms=round((time.perf_counter() - t0) * 1000.0),
+                    error_type=type(exc).__name__,
+                )
+                await params.result_callback(
+                    {"error": "A temporary system error occurred. Please apologise and offer a callback."}
+                )
+
+        return _wrapped
+
+    llm.register_function("update_order", _instrument("update_order", handle_update_order))
+    llm.register_function("confirm_order", _instrument("confirm_order", handle_confirm_order))
+    llm.register_function("get_order_status", _instrument("get_order_status", handle_get_order_status))
+    llm.register_function("cancel_order", _instrument("cancel_order", handle_cancel_order))
+    llm.register_function("check_stock", _instrument("check_stock", handle_check_stock))
+    llm.register_function("check_open_status", _instrument("check_open_status", handle_check_open_status))
+    llm.register_function("get_delivery_info", _instrument("get_delivery_info", handle_get_delivery_info))
+    llm.register_function("get_offer_info", _instrument("get_offer_info", handle_get_offer_info))
+    llm.register_function("log_complaint", _instrument("log_complaint", handle_log_complaint))
+    llm.register_function("request_refund", _instrument("request_refund", handle_request_refund))
+    llm.register_function("request_human_callback", _instrument("request_human_callback", handle_human_callback))
+    llm.register_function("save_order_note", _instrument("save_order_note", handle_save_order_note))
+    llm.register_function("get_product_detail", _instrument("get_product_detail", handle_get_product_detail))
 
 
 # ---------------------------------------------------------------------------
@@ -1021,114 +1065,142 @@ async def run_bot(
     *,
     caller_number: str = "unknown",
     http_session: aiohttp.ClientSession | None = None,
+    call_id: str | None = None,
 ) -> None:
-    """Run one voice call pipeline over a SmallWebRTCConnection."""
+    """Run one voice call pipeline over a SmallWebRTCConnection with full call observability."""
     groq_api_key = os.getenv("GROQ_API_KEY", "").strip()
     if not groq_api_key:
         raise RuntimeError("GROQ_API_KEY is not set in the environment.")
 
+    active_call_id = call_id or new_call_id()
+    call_token = set_call_id(active_call_id)
+    started_at = time.perf_counter()
+    disconnect_reason = "completed"
+    metrics.inc("calls_started")
+
     persona = resources.persona
     groq_model = os.getenv("GROQ_MODEL", DEFAULT_GROQ_MODEL).strip() or DEFAULT_GROQ_MODEL
-
-    transport = SmallWebRTCTransport(
-        webrtc_connection=webrtc_connection,
-        params=TransportParams(
-            audio_in_enabled=True,
-            audio_out_enabled=True,
-        ),
-    )
-
-    stt = CPUWhisperSTTService(
-        preloaded_model=resources.whisper_model,
-        language=resources.stt_language,
-        cpu_threads=CPU_THREADS,
-        beam_size=2,
-        vad_filter=True,
-    )
-
-    tts = LocalPiperTTSService(
-        preloaded_voice=resources.piper_voice,
-        voice_id=resources.voice_model_id,
-        speed=resources.voice_speed,
-        download_dir=MODELS_DIR / "piper",
-    )
-
-    apology_script = format_script(persona["scripts"]["human_transfer"], persona)
-    llm = ShopGroqLLMService(
-        api_key=groq_api_key,
-        model=groq_model,
-        caller_number=caller_number,
-        persona_id=persona["persona_id"],
-        apology_text=apology_script,
-    )
+    log_event(logger, "call_started", persona_id=persona["persona_id"], voice=resources.voice_model_id)
 
     order_state = OrderState(delivery_area=str(persona["delivery"]["free_area"]))
-    _register_order_tools(
-        llm,
-        persona=persona,
-        business=resources.business,
-        order_state=order_state,
-        caller_number=caller_number,
-        http_session=http_session,
-    )
 
-    messages = [{"role": "system", "content": resources.system_prompt}]
-    context = LLMContext(messages=messages, tools=_build_tool_definitions())
-
-    vad_analyzer = SileroVADAnalyzer(
-        params=VADParams(
-            min_volume=0.6,
-            stop_secs=0.4,  # 400 ms of silence
-        )
-    )
-    user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
-        context,
-        user_params=LLMUserAggregatorParams(
-            vad_analyzer=vad_analyzer,
-            # Pipecat 1.x configures interruptions on user turn start strategies
-            # (PipelineParams.allow_interruptions was removed in 1.0+).
-            user_turn_strategies=UserTurnStrategies(
-                start=[VADUserTurnStartStrategy(enable_interruptions=True)]
+    try:
+        transport = SmallWebRTCTransport(
+            webrtc_connection=webrtc_connection,
+            params=TransportParams(
+                audio_in_enabled=True,
+                audio_out_enabled=True,
             ),
-        ),
-    )
+        )
 
-    # Required pipeline order:
-    # transport.input() -> STT -> user context aggregator -> LLM -> TTS
-    # -> transport.output() -> assistant context aggregator
-    pipeline = Pipeline(
-        [
-            transport.input(),
-            stt,
-            user_aggregator,
+        stt = CPUWhisperSTTService(
+            preloaded_model=resources.whisper_model,
+            language=resources.stt_language,
+            cpu_threads=CPU_THREADS,
+            beam_size=2,
+            vad_filter=True,
+        )
+
+        tts = LocalPiperTTSService(
+            preloaded_voice=resources.piper_voice,
+            voice_id=resources.voice_model_id,
+            speed=resources.voice_speed,
+            download_dir=MODELS_DIR / "piper",
+        )
+
+        apology_script = format_script(persona["scripts"]["human_transfer"], persona)
+        llm = ShopGroqLLMService(
+            api_key=groq_api_key,
+            model=groq_model,
+            caller_number=caller_number,
+            persona_id=persona["persona_id"],
+            apology_text=apology_script,
+        )
+
+        _register_order_tools(
             llm,
-            tts,
-            transport.output(),
-            assistant_aggregator,
-        ]
-    )
+            persona=persona,
+            business=resources.business,
+            order_state=order_state,
+            caller_number=caller_number,
+            http_session=http_session,
+        )
 
-    task = PipelineTask(
-        pipeline,
-        params=PipelineParams(
-            enable_metrics=True,
-            enable_usage_metrics=True,
-        ),
-        observers=[TurnLatencyObserver()],
-    )
+        messages = [{"role": "system", "content": resources.system_prompt}]
+        context = LLMContext(messages=messages, tools=_build_tool_definitions())
 
-    greeting = format_script(persona["scripts"]["greeting"], persona)
+        vad_analyzer = SileroVADAnalyzer(
+            params=VADParams(
+                min_volume=0.6,
+                stop_secs=0.4,  # 400 ms of silence
+            )
+        )
+        user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
+            context,
+            user_params=LLMUserAggregatorParams(
+                vad_analyzer=vad_analyzer,
+                # Pipecat 1.x configures interruptions on user turn start strategies
+                # (PipelineParams.allow_interruptions was removed in 1.0+).
+                user_turn_strategies=UserTurnStrategies(
+                    start=[VADUserTurnStartStrategy(enable_interruptions=True)]
+                ),
+            ),
+        )
 
-    @transport.event_handler("on_client_connected")
-    async def on_client_connected(_transport: Any, _client: Any) -> None:
-        logger.info("Call connected (caller=%s, persona=%s). Speaking greeting via TTS.", mask_phone(caller_number), persona["persona_id"])
-        # Speak greeting straight through TTS without making an LLM request.
-        await task.queue_frames([TTSSpeakFrame(greeting)])
+        # Required pipeline order:
+        # transport.input() -> STT -> user context aggregator -> LLM -> TTS
+        # -> transport.output() -> assistant context aggregator
+        pipeline = Pipeline(
+            [
+                transport.input(),
+                stt,
+                user_aggregator,
+                llm,
+                tts,
+                transport.output(),
+                assistant_aggregator,
+            ]
+        )
 
-    @transport.event_handler("on_client_disconnected")
-    async def on_client_disconnected(_transport: Any, _client: Any) -> None:
-        logger.info("Call disconnected (caller=%s).", mask_phone(caller_number))
-        await task.cancel()
+        task = PipelineTask(
+            pipeline,
+            params=PipelineParams(
+                enable_metrics=True,
+                enable_usage_metrics=True,
+            ),
+            observers=[TurnLatencyObserver()],
+        )
 
-    runner = PipelineRunner(handle_sigint=False)
-    await runner.run(task)
+        greeting = format_script(persona["scripts"]["greeting"], persona)
+
+        @transport.event_handler("on_client_connected")
+        async def on_client_connected(_transport: Any, _client: Any) -> None:
+            log_event(logger, "call_connected", persona_id=persona["persona_id"])
+            # Speak greeting straight through TTS without making an LLM request.
+            await task.queue_frames([TTSSpeakFrame(greeting)])
+
+        @transport.event_handler("on_client_disconnected")
+        async def on_client_disconnected(_transport: Any, _client: Any) -> None:
+            nonlocal disconnect_reason
+            disconnect_reason = "caller_disconnected"
+            await task.cancel()
+
+        runner = PipelineRunner(handle_sigint=False)
+        await runner.run(task)
+    except asyncio.CancelledError:
+        disconnect_reason = "cancelled"
+        raise
+    except Exception as exc:
+        disconnect_reason = f"error:{type(exc).__name__}"
+        raise
+    finally:
+        metrics.inc("calls_completed")
+        log_event(
+            logger,
+            "call_ended",
+            duration_ms=round((time.perf_counter() - started_at) * 1000.0),
+            disconnect_reason=disconnect_reason,
+            order_confirmed=order_state.confirmed,
+            unconfirmed_items=len(order_state.items) if not order_state.confirmed else 0,
+        )
+        reset_call_id(call_token)

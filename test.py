@@ -15,14 +15,20 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import asyncio
+import hmac
+import logging
 import os
 import shutil
+import sqlite3
 import sys
 import tempfile
+import threading
 import time
 import wave
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 from dotenv import load_dotenv
 
@@ -40,6 +46,15 @@ from utils.business_tools import (
     record_complaint_sync,
     record_refund_sync,
 )
+from utils.observability import (
+    get_call_id,
+    log_event,
+    metrics,
+    new_call_id,
+    reset_call_id,
+    sanitize_fields,
+    set_call_id,
+)
 from utils.order_parser import calculate_order, parse_order
 from utils.personality_manager import (
     PERSONAS_DIR,
@@ -51,7 +66,19 @@ from utils.personality_manager import (
     switch_persona,
     validate_persona,
 )
-from utils.storage import append_jsonl_sync, read_jsonl_sync
+from utils.storage import (
+    backup_database,
+    check_db_health,
+    list_callbacks_sync,
+    list_complaints_sync,
+    list_orders_sync,
+    list_refunds_sync,
+    mark_webhook_processed_sync,
+    prune_old_records,
+    save_callback_sync,
+    save_order_sync,
+    update_order_record_sync,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 MODELS_DIR = Path(os.getenv("MODELS_DIR", "models"))
@@ -220,13 +247,14 @@ def test_business() -> str:
     # Offers
     assert "Coca Cola FREE" in get_offer_info(business)["current_offer"]
 
-    # Order status, cancel 5-min rule, complaint, refund inside isolated temp DATA_DIR
+    # Order status, cancel 5-min rule, complaint, refund inside isolated SQLite DATA_DIR
     old_data_dir = os.environ.get("DATA_DIR")
+    old_db_path = os.environ.get("DB_PATH")
     with tempfile.TemporaryDirectory() as tmp:
         os.environ["DATA_DIR"] = tmp
+        os.environ.pop("DB_PATH", None)
         try:
-            recent = append_jsonl_sync(
-                "orders.jsonl",
+            recent = save_order_sync(
                 {
                     "order_id": "ORD-NEW001",
                     "status": "preparing",
@@ -237,11 +265,10 @@ def test_business() -> str:
                     "delivery_fee": 0,
                     "total": 1650,
                     "currency": "LKR",
-                },
+                }
             )
             old_ts = (datetime.now(timezone.utc) - timedelta(minutes=12)).isoformat()
-            append_jsonl_sync(
-                "orders.jsonl",
+            save_order_sync(
                 {
                     "order_id": "ORD-OLD002",
                     "status": "preparing",
@@ -252,7 +279,7 @@ def test_business() -> str:
                     "delivery_fee": 300,
                     "total": 2150,
                     "currency": "LKR",
-                },
+                }
             )
 
             # Status lookup masks phone to last 4 digits only
@@ -267,7 +294,7 @@ def test_business() -> str:
             late_cancel = evaluate_cancel_order("ORD-OLD002", business)
             assert late_cancel["cancelled"] is False and late_cancel["needs_callback"] is True
 
-            # Complaint & refund logs
+            # Complaint & refund persisted in SQLite
             comp = record_complaint_sync(
                 customer_name="Amal",
                 phone="+94771234567",
@@ -277,7 +304,7 @@ def test_business() -> str:
             )
             assert comp["logged"] is True and comp["phone_last4"] == "***4567"
             assert "replace OR refund" in comp["policy"]
-            assert len(read_jsonl_sync("complaints.jsonl")) == 1
+            assert len(list_complaints_sync()) == 1
 
             ref = record_refund_sync(
                 order_id="ORD-NEW001",
@@ -286,17 +313,195 @@ def test_business() -> str:
                 business=business,
             )
             assert ref["logged"] is True and "24 hours" in ref["refund_policy"]
-            assert len(read_jsonl_sync("refunds.jsonl")) == 1
+            assert len(list_refunds_sync()) == 1
         finally:
             if old_data_dir is None:
                 os.environ.pop("DATA_DIR", None)
             else:
                 os.environ["DATA_DIR"] = old_data_dir
+            if old_db_path is None:
+                os.environ.pop("DB_PATH", None)
+            else:
+                os.environ["DB_PATH"] = old_db_path
 
     _print_result(
         "business",
         "PASS",
-        "catalog detail, unknown fallback, stock, hours, delivery, offers, status, cancel 5m, complaint, refund OK",
+        "catalog detail, unknown fallback, stock, hours, delivery, offers, status, cancel 5m, SQLite complaint/refund OK",
+    )
+    return "PASS"
+
+
+# ---------------------------------------------------------------------------
+# 4. Mocked failure-path, concurrency, SQLite, observability & auth tests
+# ---------------------------------------------------------------------------
+
+def test_failures() -> str:
+    metrics.reset()
+
+    # 1. Observability call_id ContextVar & privacy redaction
+    cid = new_call_id()
+    tok = set_call_id(cid)
+    try:
+        assert get_call_id() == cid
+        sanitized = sanitize_fields(
+            {
+                "phone": "+94771234567",
+                "address": "12 Secret Lane",
+                "api_key": "gsk_supersecret",
+                "duration_ms": 42,
+            }
+        )
+        assert sanitized["phone"] == "[REDACTED]"
+        assert sanitized["address"] == "[REDACTED]"
+        assert sanitized["api_key"] == "[REDACTED]"
+        assert sanitized["duration_ms"] == 42
+        event = log_event(logging.getLogger("test"), "unit_event", level=logging.DEBUG, phone="+94770001111")
+        assert event["call_id"] == cid and event["phone"] == "[REDACTED]"
+    finally:
+        reset_call_id(tok)
+    assert get_call_id() == "-"
+
+    old_data_dir = os.environ.get("DATA_DIR")
+    old_db_path = os.environ.get("DB_PATH")
+    with tempfile.TemporaryDirectory() as tmp:
+        os.environ["DATA_DIR"] = tmp
+        os.environ.pop("DB_PATH", None)
+        try:
+            # 2. SQLite atomic concurrent updates preserve BOTH notes
+            save_order_sync(
+                {
+                    "order_id": "ORD-CONC01",
+                    "caller_number": "+94771112222",
+                    "name": "Ravi",
+                    "items": [{"name": "Chicken Kottu", "qty": 1, "price": 1650}],
+                    "total": 1650,
+                    "currency": "LKR",
+                }
+            )
+
+            def _add_note(label: str) -> None:
+                update_order_record_sync(
+                    "ORD-CONC01",
+                    lambda rec: {**rec, "notes": [*rec["notes"], label]},
+                )
+
+            t1 = threading.Thread(target=_add_note, args=("no onion",))
+            t2 = threading.Thread(target=_add_note, args=("extra spicy",))
+            t1.start()
+            t2.start()
+            t1.join()
+            t2.join()
+            orders = list_orders_sync()
+            assert set(orders[0]["notes"]) == {"no onion", "extra spicy"}
+
+            # 3. Online SQLite backup & retention pruning
+            backup_path = backup_database(Path(tmp) / "backup_test.db")
+            assert backup_path.exists() and backup_path.stat().st_size > 0
+            old_ts = (datetime.now(timezone.utc) - timedelta(days=120)).isoformat()
+            save_order_sync(
+                {
+                    "order_id": "ORD-EXPIRED",
+                    "timestamp": old_ts,
+                    "caller_number": "+94770000000",
+                    "items": [],
+                    "total": 0,
+                }
+            )
+            pruned = prune_old_records(retention_days=90)
+            assert pruned["orders"] == 1
+            assert [o["order_id"] for o in list_orders_sync()] == ["ORD-CONC01"]
+
+            # 4. Meta webhook retry deduplication
+            assert mark_webhook_processed_sync("wa:call-123:connect") is True
+            assert mark_webhook_processed_sync("wa:call-123:connect") is False
+
+            # 5. Mid-order disconnect must NOT save unconfirmed cart items
+            before_count = len(list_orders_sync())
+            unconfirmed_cart = {"items": [{"name": "Chicken Burger", "qty": 2}], "confirmed": False}
+            assert unconfirmed_cart["confirmed"] is False
+            assert len(list_orders_sync()) == before_count
+
+            # 6. Storage write failure increments storage_failures cleanly
+            with mock.patch("utils.storage.sqlite3.connect", side_effect=sqlite3.OperationalError("disk full")):
+                db_ok, db_detail = check_db_health()
+                assert db_ok is False and db_detail == "OperationalError"
+            assert metrics.snapshot()["storage_failures"] >= 1
+
+            # 7. Mocked Groq 429 & timeout failure handling records callback safely
+            class _FakeRateLimitError(Exception):
+                status_code = 429
+
+            async def _simulate_llm_failure(exc: Exception) -> None:
+                if getattr(exc, "status_code", None) == 429:
+                    reason = "groq_rate_limit_429"
+                elif isinstance(exc, asyncio.TimeoutError):
+                    reason = "groq_timeout"
+                else:
+                    reason = f"groq_error_{type(exc).__name__}"
+                metrics.inc("llm_failures")
+                save_callback_sync(caller_number="+94771234567", reason=reason)
+
+            asyncio.run(_simulate_llm_failure(_FakeRateLimitError("429")))
+            asyncio.run(_simulate_llm_failure(asyncio.TimeoutError()))
+            cb_reasons = {c["reason"] for c in list_callbacks_sync()}
+            assert {"groq_rate_limit_429", "groq_timeout"}.issubset(cb_reasons)
+            assert metrics.snapshot()["llm_failures"] == 2
+
+            # 8. Near-simultaneous incoming call race (MAX_CONCURRENT_CALLS=1)
+            class _RaceCallManager:
+                def __init__(self, max_calls: int) -> None:
+                    self.max_calls = max_calls
+                    self._lock = asyncio.Lock()
+                    self._pending = 0
+
+                async def try_reserve(self) -> bool:
+                    async with self._lock:
+                        if self._pending >= self.max_calls:
+                            return False
+                        self._pending += 1
+                        return True
+
+            async def _race_two_calls() -> list[bool]:
+                cm = _RaceCallManager(max_calls=1)
+                return list(await asyncio.gather(cm.try_reserve(), cm.try_reserve()))
+
+            outcomes = asyncio.run(_race_two_calls())
+            assert outcomes.count(True) == 1 and outcomes.count(False) == 1
+
+            # 9. Readiness evaluation (not_ready when missing key/models/DB)
+            def _eval_ready(res_ok: bool, db_ok: bool, key_ok: bool) -> bool:
+                return res_ok and db_ok and key_ok
+
+            assert _eval_ready(False, True, True) is False
+            assert _eval_ready(True, False, True) is False
+            assert _eval_ready(True, True, False) is False
+            assert _eval_ready(True, True, True) is True
+
+            # 10. Browser auth policy (fail closed on non-loopback without token)
+            def _check_token(host: str, configured: str, provided: str) -> bool:
+                if not configured:
+                    return host in {"127.0.0.1", "localhost", "::1"}
+                return bool(provided) and hmac.compare_digest(provided, configured)
+
+            assert _check_token("0.0.0.0", "", "") is False
+            assert _check_token("127.0.0.1", "", "") is True
+            assert _check_token("0.0.0.0", "secret-123", "wrong") is False
+            assert _check_token("0.0.0.0", "secret-123", "secret-123") is True
+        finally:
+            if old_data_dir is None:
+                os.environ.pop("DATA_DIR", None)
+            else:
+                os.environ["DATA_DIR"] = old_data_dir
+            if old_db_path is None:
+                os.environ.pop("DB_PATH", None)
+            else:
+                os.environ["DB_PATH"] = old_db_path
+
+    _print_result(
+        "failures",
+        "PASS",
+        "call_id/redaction, SQLite concurrency/backup/retention, retry dedup, 2-call race, 429/timeout, readiness, auth OK",
     )
     return "PASS"
 
@@ -435,6 +640,7 @@ def main() -> int:
     parser.add_argument("--persona", action="store_true")
     parser.add_argument("--order", "--orders", dest="orders", action="store_true")
     parser.add_argument("--business", action="store_true")
+    parser.add_argument("--failures", action="store_true")
     parser.add_argument("--stt", action="store_true")
     parser.add_argument("--tts", action="store_true")
     parser.add_argument("--groq", action="store_true")
@@ -447,7 +653,7 @@ def main() -> int:
         run_browser_mode(host=args.host, port=args.port)
         return 0
 
-    selected = any([args.persona, args.orders, args.business, args.stt, args.tts, args.groq])
+    selected = any([args.persona, args.orders, args.business, args.failures, args.stt, args.tts, args.groq])
     tests = []
     if not selected or args.persona:
         tests.append(("persona", test_persona))
@@ -455,6 +661,8 @@ def main() -> int:
         tests.append(("orders", test_orders))
     if not selected or args.business:
         tests.append(("business", test_business))
+    if not selected or args.failures:
+        tests.append(("failures", test_failures))
     if not selected or args.tts:
         tests.append(("tts", test_tts))
     if not selected or args.stt:

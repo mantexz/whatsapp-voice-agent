@@ -1,6 +1,6 @@
 # voice-shop-agent
 
-Open-source, CPU-only real-time AI voice agent that answers **WhatsApp voice calls**, takes orders with deterministic Python math, answers any business question from a single YAML knowledge base, handles complaints/refunds/cancellations/order status, and saves records to `data/*.jsonl`.
+Open-source, CPU-only real-time AI voice agent that answers **WhatsApp voice calls**, takes orders with deterministic Python math, answers any business question from a single YAML knowledge base, handles complaints/refunds/cancellations/order status, and saves records safely in SQLite (`data/shop.db`, WAL mode).
 
 Nothing about any specific business, town, country, or currency is hard-coded in Python. Each shop runs its own copy with its own `.env` keys and edits **`personas/active_persona.yaml`** (agent identity, voice, tone, scripts, menu, delivery) and **`knowledge/business.yaml`** (shop info, detailed catalog, payments, offers, policies, FAQ) with no code changes.
 
@@ -60,7 +60,7 @@ To reuse `voice-shop-agent` for a **Pharmacy, Salon, Grocery, Hardware, Bakery, 
 Every business owner running their own copy is responsible for:
 1. **Your own accounts & keys:** Use your own Meta WhatsApp Business account, Groq API key, domain, and server. Never share keys or commit `.env`.
 2. **AI disclosure:** Clearly inform callers (in your greeting script or business profile) that they are speaking to an AI assistant if required in your region.
-3. **Data protection:** `data/orders.jsonl`, `data/complaints.jsonl`, `data/refunds.jsonl`, and `data/callbacks.jsonl` store caller phone numbers, names, and delivery addresses. Secure your server, restrict access, back up/delete records according to local privacy law, and never expose `data/` publicly.
+3. **Data protection:** `data/shop.db` (`orders`, `complaints`, `refunds`, `callbacks`, `processed_webhooks`) stores caller phone numbers, names, and delivery addresses. Secure your server, restrict access, run online backups (`utils.storage.backup_database()`), prune old rows (`DATA_RETENTION_DAYS=90`, `utils.storage.prune_old_records()`), and never expose `data/` publicly.
 4. **Voice attribution:** If you use the default Rani voice (`en_GB-cori-medium`), retain the CC BY 4.0 attribution for Hi-Fi TTS reader 92 (Cori Samuel) listed in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
 
 ---
@@ -95,7 +95,7 @@ Every business owner running their own copy is responsible for:
    ```bash
    # Fast offline checks (no models or API key required):
    python -m py_compile bot.py server.py
-   python test.py --persona --order --business
+   python test.py --persona --order --business --failures
 
    # Full suite (includes local TTS, STT, and Groq API):
    python test.py
@@ -212,7 +212,10 @@ Kasun's voice (`en_US-joe-medium`), greeting, humour, and speaking style take ef
 | `HOST` / `PORT` / `LOG_LEVEL` | `0.0.0.0` / `8000` / `INFO` | Server bind address, port, and logging verbosity |
 | `DOMAIN` | `localhost` | Public domain for automatic Caddy HTTPS in Docker |
 | `STUN_URL` / `TURN_*` | Google STUN | ICE servers for WebRTC media |
-| `ENABLE_BROWSER_MODE` | `false` | Expose `/browser` and `/api/offer` for local testing |
+| `ENABLE_BROWSER_MODE` | `false` | Expose `/browser` and `/api/offer` for local testing (keep `false` in production) |
+| `BROWSER_ACCESS_TOKEN` | *(blank)* | Required token for `/browser` and `/api/offer` on non-loopback hosts |
+| `READINESS_CHECK_REMOTE` | `false` | When `true`, `/ready` probes Groq reachability (cached 30s) |
+| `DATA_RETENTION_DAYS` | `90` | Default retention window for `prune_old_records()` |
 
 ### Business Knowledge Schema (`knowledge/business.yaml`)
 
@@ -226,6 +229,10 @@ All 7 sections are validated at startup (generic field names work for any shop t
 - `faq`: list of `{q, a}` entries
 
 > Keep item names, prices, and delivery fees synchronized between `personas/active_persona.yaml` and `knowledge/business.yaml`.
+
+### Health Endpoints
+- **`GET /health` (liveness):** Returns HTTP `200 {"status": "ok"}` while the server process is alive (used by Docker `HEALTHCHECK` so a transient API blip doesn't drop an active call).
+- **`GET /ready` (readiness):** Checks loaded models/YAML, SQLite health, `GROQ_API_KEY`, optional Groq remote reachability (`READINESS_CHECK_REMOTE=true`), call capacity, and observability counters (`calls_started`, `calls_rejected`, `duplicate_webhooks`, `tool_failures`, `llm_failures`, `storage_failures`). Returns HTTP **`503`** (`status: "not_ready"`) if anything required is missing.
 
 ### Project Structure
 

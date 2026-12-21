@@ -1,13 +1,14 @@
-"""Persistent JSONL storage for orders, complaints, refunds, and callbacks.
+"""SQLite-backed persistent storage (WAL mode, stdlib only) + owner alerts.
 
-All customer-facing files live under `data/` (gitignored):
-- orders.jsonl
-- complaints.jsonl
-- refunds.jsonl
-- callbacks.jsonl
+Replaces JSONL rewrite loops with atomic SQLite transactions in `data/shop.db`:
+- `orders`              confirmed orders with atomic status/note updates
+- `complaints`          logged customer complaints
+- `refunds`             logged refund requests
+- `callbacks`           human callback requests
+- `processed_webhooks`  Meta webhook retry deduplication (idempotency keys)
 
-Owner WhatsApp alerts are attempted safely if configured; failures are logged
-clearly and NEVER crash a live call or prevent saving records locally.
+Includes online backup (`backup_database`) and retention cleanup (`prune_old_records`).
+Owner WhatsApp alerts are best-effort and NEVER crash a call or block local writes.
 """
 
 from __future__ import annotations
@@ -17,16 +18,76 @@ import json
 import logging
 import os
 import secrets
-from datetime import datetime, timezone
+import sqlite3
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
+from utils.observability import log_event, metrics
 
 logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-_WRITE_LOCK = asyncio.Lock()
-
 META_GRAPH_API_VERSION = "v22.0"
+
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS orders (
+    order_id TEXT PRIMARY KEY,
+    timestamp TEXT NOT NULL,
+    status TEXT NOT NULL,
+    caller_number TEXT,
+    business_name TEXT,
+    persona_id TEXT,
+    name TEXT,
+    address TEXT,
+    delivery_area TEXT,
+    delivery_fee REAL DEFAULT 0,
+    subtotal REAL DEFAULT 0,
+    total REAL DEFAULT 0,
+    currency TEXT,
+    eta TEXT,
+    items_json TEXT NOT NULL,
+    notes_json TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_orders_timestamp ON orders(timestamp);
+CREATE INDEX IF NOT EXISTS idx_orders_caller ON orders(caller_number);
+
+CREATE TABLE IF NOT EXISTS complaints (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp TEXT NOT NULL,
+    customer_name TEXT,
+    phone TEXT,
+    issue TEXT NOT NULL,
+    order_id TEXT,
+    status TEXT NOT NULL,
+    persona_id TEXT
+);
+
+CREATE TABLE IF NOT EXISTS refunds (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp TEXT NOT NULL,
+    order_id TEXT,
+    reason TEXT NOT NULL,
+    caller_number TEXT,
+    status TEXT NOT NULL,
+    persona_id TEXT
+);
+
+CREATE TABLE IF NOT EXISTS callbacks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp TEXT NOT NULL,
+    caller_number TEXT,
+    reason TEXT NOT NULL,
+    persona_id TEXT,
+    notes TEXT
+);
+
+CREATE TABLE IF NOT EXISTS processed_webhooks (
+    idempotency_key TEXT PRIMARY KEY,
+    received_at TEXT NOT NULL
+);
+"""
 
 
 def get_data_dir() -> Path:
@@ -37,6 +98,52 @@ def get_data_dir() -> Path:
         data_dir = PROJECT_ROOT / data_dir
     data_dir.mkdir(parents=True, exist_ok=True)
     return data_dir
+
+
+def get_db_path() -> Path:
+    """Return the configured SQLite database file path."""
+    raw = os.getenv("DB_PATH", "")
+    if raw.strip():
+        candidate = Path(raw.strip())
+        return candidate if candidate.is_absolute() else PROJECT_ROOT / candidate
+    return get_data_dir() / "shop.db"
+
+
+def _connect() -> sqlite3.Connection:
+    """Open a WAL-mode SQLite connection with row factory and busy timeout."""
+    db_path = get_db_path()
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA busy_timeout=5000;")
+    conn.execute("PRAGMA foreign_keys=ON;")
+    conn.executescript(_SCHEMA_SQL)
+    return conn
+
+
+def init_db() -> Path:
+    """Ensure the SQLite database and schema exist."""
+    conn = _connect()
+    try:
+        conn.execute("SELECT 1")
+    finally:
+        conn.close()
+    return get_db_path()
+
+
+def check_db_health() -> tuple[bool, str]:
+    """Check SQLite readability and schema readiness."""
+    try:
+        conn = _connect()
+        try:
+            conn.execute("SELECT COUNT(*) FROM orders").fetchone()
+        finally:
+            conn.close()
+        return True, "ok"
+    except Exception as exc:
+        metrics.inc("storage_failures")
+        return False, type(exc).__name__
 
 
 def generate_order_id() -> str:
@@ -54,112 +161,403 @@ def mask_phone(phone: str | None) -> str:
     return f"***{digits[-4:]}"
 
 
-def _sync_append(path: Path, line: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as f:
-        f.write(line)
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
-def read_jsonl_sync(filename: str) -> list[dict[str, Any]]:
-    """Read all valid JSON records from `data/{filename}`."""
-    path = get_data_dir() / filename
-    if not path.exists():
-        return []
-    records: list[dict[str, Any]] = []
-    with path.open("r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                records.append(json.loads(line))
-            except json.JSONDecodeError:
-                logger.warning("Skipping malformed JSON line in %s", path)
-    return records
-
-
-def _sync_write_all(path: Path, records: list[dict[str, Any]]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    with tmp.open("w", encoding="utf-8") as f:
-        for rec in records:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    tmp.replace(path)
-
-
-def append_jsonl_sync(filename: str, record: dict[str, Any]) -> dict[str, Any]:
-    """Synchronously append a timestamped JSON record to `data/{filename}`."""
-    path = get_data_dir() / filename
-    payload = {
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        **record,
+def _row_to_order(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "order_id": row["order_id"],
+        "timestamp": row["timestamp"],
+        "status": row["status"],
+        "caller_number": row["caller_number"],
+        "business_name": row["business_name"],
+        "persona_id": row["persona_id"],
+        "name": row["name"],
+        "address": row["address"],
+        "delivery_area": row["delivery_area"],
+        "delivery_fee": row["delivery_fee"],
+        "subtotal": row["subtotal"],
+        "total": row["total"],
+        "currency": row["currency"],
+        "eta": row["eta"],
+        "items": json.loads(row["items_json"] or "[]"),
+        "notes": json.loads(row["notes_json"] or "[]"),
     }
-    _sync_append(path, json.dumps(payload, ensure_ascii=False) + "\n")
-    return payload
 
 
-async def append_jsonl(filename: str, record: dict[str, Any]) -> Path:
-    """Atomically append one JSON record line to `data/{filename}`."""
-    path = get_data_dir() / filename
-    payload = {
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        **record,
+# ---------------------------------------------------------------------------
+# Idempotency for Meta webhook retries
+# ---------------------------------------------------------------------------
+
+def mark_webhook_processed_sync(idempotency_key: str) -> bool:
+    """Return True if this webhook key is NEW and recorded; False if duplicate retry."""
+    conn = _connect()
+    try:
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO processed_webhooks (idempotency_key, received_at) VALUES (?, ?)",
+            (idempotency_key, _now_iso()),
+        )
+        return cur.rowcount == 1
+    except Exception:
+        metrics.inc("storage_failures")
+        raise
+    finally:
+        conn.close()
+
+
+async def mark_webhook_processed(idempotency_key: str) -> bool:
+    return await asyncio.to_thread(mark_webhook_processed_sync, idempotency_key)
+
+
+# ---------------------------------------------------------------------------
+# Synchronous CRUD helpers (used by pure-Python business tools & tests)
+# ---------------------------------------------------------------------------
+
+def save_order_sync(order: dict[str, Any]) -> dict[str, Any]:
+    """Insert a confirmed order atomically into SQLite."""
+    record = {
+        "order_id": order.get("order_id") or generate_order_id(),
+        "timestamp": order.get("timestamp") or _now_iso(),
+        "status": order.get("status") or "preparing",
+        "caller_number": order.get("caller_number") or "unknown",
+        "business_name": order.get("business_name") or "",
+        "persona_id": order.get("persona_id") or "",
+        "name": order.get("name") or "",
+        "address": order.get("address") or "",
+        "delivery_area": order.get("delivery_area") or "",
+        "delivery_fee": float(order.get("delivery_fee", 0) or 0),
+        "subtotal": float(order.get("subtotal", 0) or 0),
+        "total": float(order.get("total", 0) or 0),
+        "currency": order.get("currency") or "",
+        "eta": order.get("eta"),
+        "items": list(order.get("items") or []),
+        "notes": list(order.get("notes") or []),
     }
-    line = json.dumps(payload, ensure_ascii=False) + "\n"
-    async with _WRITE_LOCK:
-        await asyncio.to_thread(_sync_append, path, line)
-    return path
+    conn = _connect()
+    try:
+        conn.execute(
+            """
+            INSERT INTO orders (
+                order_id, timestamp, status, caller_number, business_name, persona_id,
+                name, address, delivery_area, delivery_fee, subtotal, total, currency,
+                eta, items_json, notes_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                record["order_id"],
+                record["timestamp"],
+                record["status"],
+                record["caller_number"],
+                record["business_name"],
+                record["persona_id"],
+                record["name"],
+                record["address"],
+                record["delivery_area"],
+                record["delivery_fee"],
+                record["subtotal"],
+                record["total"],
+                record["currency"],
+                record["eta"],
+                json.dumps(record["items"], ensure_ascii=False),
+                json.dumps(record["notes"], ensure_ascii=False),
+            ),
+        )
+        log_event(
+            logger,
+            "order_saved",
+            order_id=record["order_id"],
+            items_count=len(record["items"]),
+            total=record["total"],
+            currency=record["currency"],
+        )
+        return record
+    except Exception:
+        metrics.inc("storage_failures")
+        raise
+    finally:
+        conn.close()
 
 
-async def read_jsonl(filename: str) -> list[dict[str, Any]]:
-    """Asynchronously read all records from `data/{filename}`."""
-    async with _WRITE_LOCK:
-        return await asyncio.to_thread(read_jsonl_sync, filename)
+def list_orders_sync(limit: int = 200) -> list[dict[str, Any]]:
+    """Return recent orders newest-first."""
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM orders ORDER BY timestamp DESC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+        return [_row_to_order(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def update_order_record_sync(order_id: str, updater: Any) -> dict[str, Any] | None:
+    """Atomically update a single order row inside a BEGIN IMMEDIATE transaction."""
+    target_id = order_id.strip().upper()
+    conn = _connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT * FROM orders WHERE UPPER(order_id) = ?",
+            (target_id,),
+        ).fetchone()
+        if row is None:
+            conn.execute("ROLLBACK")
+            return None
+
+        updated = updater(_row_to_order(row))
+        conn.execute(
+            """
+            UPDATE orders
+            SET status = ?, notes_json = ?, items_json = ?, delivery_area = ?,
+                delivery_fee = ?, subtotal = ?, total = ?, eta = ?
+            WHERE UPPER(order_id) = ?
+            """,
+            (
+                updated.get("status", row["status"]),
+                json.dumps(updated.get("notes") or [], ensure_ascii=False),
+                json.dumps(updated.get("items") or [], ensure_ascii=False),
+                updated.get("delivery_area", row["delivery_area"]),
+                float(updated.get("delivery_fee", row["delivery_fee"]) or 0),
+                float(updated.get("subtotal", row["subtotal"]) or 0),
+                float(updated.get("total", row["total"]) or 0),
+                updated.get("eta", row["eta"]),
+                target_id,
+            ),
+        )
+        conn.execute("COMMIT")
+        return updated
+    except Exception:
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        metrics.inc("storage_failures")
+        raise
+    finally:
+        conn.close()
+
+
+def save_complaint_sync(
+    *,
+    customer_name: str,
+    phone: str,
+    issue: str,
+    order_id: str = "",
+    persona_id: str | None = None,
+) -> dict[str, Any]:
+    record = {
+        "timestamp": _now_iso(),
+        "customer_name": customer_name or "unknown",
+        "phone": phone or "unknown",
+        "issue": issue,
+        "order_id": order_id or "",
+        "status": "open",
+        "persona_id": persona_id or "",
+    }
+    conn = _connect()
+    try:
+        cur = conn.execute(
+            """
+            INSERT INTO complaints (timestamp, customer_name, phone, issue, order_id, status, persona_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                record["timestamp"],
+                record["customer_name"],
+                record["phone"],
+                record["issue"],
+                record["order_id"],
+                record["status"],
+                record["persona_id"],
+            ),
+        )
+        record["id"] = cur.lastrowid
+        log_event(logger, "complaint_saved", complaint_id=cur.lastrowid, order_id=record["order_id"] or "n/a")
+        return record
+    except Exception:
+        metrics.inc("storage_failures")
+        raise
+    finally:
+        conn.close()
+
+
+def list_complaints_sync(limit: int = 200) -> list[dict[str, Any]]:
+    conn = _connect()
+    try:
+        rows = conn.execute("SELECT * FROM complaints ORDER BY id DESC LIMIT ?", (int(limit),)).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def save_refund_sync(
+    *,
+    order_id: str,
+    reason: str,
+    caller_number: str = "unknown",
+    persona_id: str | None = None,
+) -> dict[str, Any]:
+    record = {
+        "timestamp": _now_iso(),
+        "order_id": order_id or "unknown",
+        "reason": reason,
+        "caller_number": caller_number or "unknown",
+        "status": "pending_review",
+        "persona_id": persona_id or "",
+    }
+    conn = _connect()
+    try:
+        cur = conn.execute(
+            """
+            INSERT INTO refunds (timestamp, order_id, reason, caller_number, status, persona_id)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                record["timestamp"],
+                record["order_id"],
+                record["reason"],
+                record["caller_number"],
+                record["status"],
+                record["persona_id"],
+            ),
+        )
+        record["id"] = cur.lastrowid
+        log_event(logger, "refund_saved", refund_id=cur.lastrowid, order_id=record["order_id"])
+        return record
+    except Exception:
+        metrics.inc("storage_failures")
+        raise
+    finally:
+        conn.close()
+
+
+def list_refunds_sync(limit: int = 200) -> list[dict[str, Any]]:
+    conn = _connect()
+    try:
+        rows = conn.execute("SELECT * FROM refunds ORDER BY id DESC LIMIT ?", (int(limit),)).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def save_callback_sync(
+    *,
+    caller_number: str,
+    reason: str,
+    persona_id: str | None = None,
+    notes: str | None = None,
+) -> dict[str, Any]:
+    record = {
+        "timestamp": _now_iso(),
+        "caller_number": caller_number or "unknown",
+        "reason": reason,
+        "persona_id": persona_id or "",
+        "notes": notes or "",
+    }
+    conn = _connect()
+    try:
+        cur = conn.execute(
+            """
+            INSERT INTO callbacks (timestamp, caller_number, reason, persona_id, notes)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                record["timestamp"],
+                record["caller_number"],
+                record["reason"],
+                record["persona_id"],
+                record["notes"],
+            ),
+        )
+        record["id"] = cur.lastrowid
+        log_event(logger, "callback_saved", callback_id=cur.lastrowid, reason=reason)
+        return record
+    except Exception:
+        metrics.inc("storage_failures")
+        raise
+    finally:
+        conn.close()
+
+
+def list_callbacks_sync(limit: int = 200) -> list[dict[str, Any]]:
+    conn = _connect()
+    try:
+        rows = conn.execute("SELECT * FROM callbacks ORDER BY id DESC LIMIT ?", (int(limit),)).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Backup & retention policy
+# ---------------------------------------------------------------------------
+
+def backup_database(dest_path: Path | None = None) -> Path:
+    """Create a consistent online backup of the SQLite database."""
+    src_path = get_db_path()
+    if dest_path is None:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        backup_dir = get_data_dir() / "backups"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        dest_path = backup_dir / f"shop_{stamp}.db"
+    else:
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+
+    src = _connect()
+    dst = sqlite3.connect(str(dest_path))
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+    log_event(logger, "db_backup_created", backup_file=dest_path.name)
+    return dest_path
+
+
+def prune_old_records(retention_days: int | None = None) -> dict[str, int]:
+    """Delete records older than `retention_days` (default: DATA_RETENTION_DAYS or 90)."""
+    days = retention_days if retention_days is not None else int(os.getenv("DATA_RETENTION_DAYS", "90"))
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=max(1, days))).isoformat()
+
+    conn = _connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        counts = {
+            "orders": conn.execute("DELETE FROM orders WHERE timestamp < ?", (cutoff,)).rowcount,
+            "complaints": conn.execute("DELETE FROM complaints WHERE timestamp < ?", (cutoff,)).rowcount,
+            "refunds": conn.execute("DELETE FROM refunds WHERE timestamp < ?", (cutoff,)).rowcount,
+            "callbacks": conn.execute("DELETE FROM callbacks WHERE timestamp < ?", (cutoff,)).rowcount,
+            "processed_webhooks": conn.execute(
+                "DELETE FROM processed_webhooks WHERE received_at < ?",
+                (cutoff,),
+            ).rowcount,
+        }
+        conn.execute("COMMIT")
+        log_event(logger, "db_retention_pruned", retention_days=days, deleted=counts)
+        return counts
+    except Exception:
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        metrics.inc("storage_failures")
+        raise
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Async wrappers used by the Pipecat pipeline
+# ---------------------------------------------------------------------------
+
+async def save_order(order: dict[str, Any]) -> dict[str, Any]:
+    return await asyncio.to_thread(save_order_sync, order)
 
 
 async def update_order_record(order_id: str, updater: Any) -> dict[str, Any] | None:
-    """Atomically update a matching order in `data/orders.jsonl`.
-
-    `updater(record)` mutates and returns the updated dict. Returns None if not found.
-    """
-    path = get_data_dir() / "orders.jsonl"
-    target_id = order_id.strip().upper()
-
-    async with _WRITE_LOCK:
-        def _do_update() -> dict[str, Any] | None:
-            records = read_jsonl_sync("orders.jsonl")
-            updated_record: dict[str, Any] | None = None
-            for idx, rec in enumerate(records):
-                if str(rec.get("order_id", "")).strip().upper() == target_id:
-                    updated_record = updater(dict(rec))
-                    records[idx] = updated_record
-                    break
-            if updated_record is not None:
-                _sync_write_all(path, records)
-            return updated_record
-
-        return await asyncio.to_thread(_do_update)
-
-
-async def save_order(order: dict[str, Any]) -> dict[str, Any]:
-    """Append a confirmed order record with order_id and status to `data/orders.jsonl`."""
-    record = {
-        "order_id": order.get("order_id") or generate_order_id(),
-        "status": order.get("status") or "preparing",
-        "notes": order.get("notes") or [],
-        **order,
-    }
-    path = await append_jsonl("orders.jsonl", record)
-    logger.info(
-        "Saved confirmed order %s to %s (items=%d, total=%s %s, caller=%s)",
-        record["order_id"],
-        path,
-        len(record.get("items", [])),
-        record.get("total"),
-        record.get("currency", ""),
-        mask_phone(record.get("caller_number")),
-    )
-    return record
+    return await asyncio.to_thread(update_order_record_sync, order_id, updater)
 
 
 async def save_complaint(
@@ -170,24 +568,14 @@ async def save_complaint(
     order_id: str = "",
     persona_id: str | None = None,
 ) -> dict[str, Any]:
-    """Append a complaint record to `data/complaints.jsonl`."""
-    record: dict[str, Any] = {
-        "customer_name": customer_name or "unknown",
-        "phone": phone or "unknown",
-        "issue": issue,
-        "order_id": order_id or "",
-        "status": "open",
-    }
-    if persona_id:
-        record["persona_id"] = persona_id
-    path = await append_jsonl("complaints.jsonl", record)
-    logger.info(
-        "Recorded complaint in %s (order=%s, caller=%s)",
-        path,
-        order_id or "n/a",
-        mask_phone(phone),
+    return await asyncio.to_thread(
+        save_complaint_sync,
+        customer_name=customer_name,
+        phone=phone,
+        issue=issue,
+        order_id=order_id,
+        persona_id=persona_id,
     )
-    return record
 
 
 async def save_refund(
@@ -197,23 +585,13 @@ async def save_refund(
     caller_number: str = "unknown",
     persona_id: str | None = None,
 ) -> dict[str, Any]:
-    """Append a refund request to `data/refunds.jsonl`."""
-    record: dict[str, Any] = {
-        "order_id": order_id or "unknown",
-        "reason": reason,
-        "caller_number": caller_number or "unknown",
-        "status": "pending_review",
-    }
-    if persona_id:
-        record["persona_id"] = persona_id
-    path = await append_jsonl("refunds.jsonl", record)
-    logger.info(
-        "Recorded refund request in %s (order=%s, caller=%s)",
-        path,
-        order_id or "n/a",
-        mask_phone(caller_number),
+    return await asyncio.to_thread(
+        save_refund_sync,
+        order_id=order_id,
+        reason=reason,
+        caller_number=caller_number,
+        persona_id=persona_id,
     )
-    return record
 
 
 async def save_callback_request(
@@ -222,40 +600,28 @@ async def save_callback_request(
     reason: str,
     persona_id: str | None = None,
     notes: str | None = None,
-) -> Path:
-    """Append a human callback request to `data/callbacks.jsonl`."""
-    record: dict[str, Any] = {
-        "caller_number": caller_number or "unknown",
-        "reason": reason,
-    }
-    if persona_id:
-        record["persona_id"] = persona_id
-    if notes:
-        record["notes"] = notes
-
-    path = await append_jsonl("callbacks.jsonl", record)
-    logger.info(
-        "Recorded callback request in %s (reason=%s, caller=%s)",
-        path,
-        reason,
-        mask_phone(caller_number),
+) -> dict[str, Any]:
+    return await asyncio.to_thread(
+        save_callback_sync,
+        caller_number=caller_number,
+        reason=reason,
+        persona_id=persona_id,
+        notes=notes,
     )
-    return path
 
 
-async def _send_whatsapp_owner_payload(
-    body: dict[str, Any],
-    session: Any = None,
-) -> bool:
-    """POST a WhatsApp Cloud API message to OWNER_PHONE if credentials allow."""
+# ---------------------------------------------------------------------------
+# Best-effort owner WhatsApp notifications
+# ---------------------------------------------------------------------------
+
+async def _send_whatsapp_owner_payload(body: dict[str, Any], session: Any = None) -> bool:
     owner_phone = os.getenv("OWNER_PHONE", "").strip()
     token = os.getenv("WHATSAPP_TOKEN", "").strip()
     phone_number_id = os.getenv("WHATSAPP_PHONE_NUMBER_ID", "").strip()
 
     if not owner_phone:
-        logger.info("OWNER_PHONE not set; record logged locally without WhatsApp alert.")
+        logger.info("OWNER_PHONE not set; record saved locally without WhatsApp alert.")
         return False
-
     if not token or not phone_number_id:
         logger.warning("WhatsApp credentials missing; owner alert skipped (saved locally).")
         return False
@@ -267,33 +633,23 @@ async def _send_whatsapp_owner_payload(
         return False
 
     url = f"https://graph.facebook.com/{META_GRAPH_API_VERSION}/{phone_number_id}/messages"
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Content-Type": "application/json",
-    }
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
 
     owns_session = session is None
     client = session or aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10))
     try:
         async with client.post(url, headers=headers, json=body) as resp:
             if 200 <= resp.status < 300:
-                logger.info("Sent WhatsApp alert to owner (%s).", mask_phone(owner_phone))
+                log_event(logger, "owner_alert_sent")
                 return True
-
             err_text = await resp.text()
             if "131047" in err_text or "re-engagement" in err_text.lower():
-                logger.warning(
-                    "Meta blocked free-form owner WhatsApp alert (outside 24h window). "
-                    "Set WHATSAPP_OWNER_TEMPLATE_NAME with an approved template to alert anytime."
-                )
+                log_event(logger, "owner_alert_blocked_24h_window", level=logging.WARNING)
             else:
-                logger.warning(
-                    "Owner WhatsApp alert failed (HTTP %s). Check Meta messaging rules/template.",
-                    resp.status,
-                )
+                log_event(logger, "owner_alert_failed", level=logging.WARNING, http_status=resp.status)
             return False
     except Exception as exc:
-        logger.warning("Owner WhatsApp alert failed (%s); saved locally.", type(exc).__name__)
+        log_event(logger, "owner_alert_error", level=logging.WARNING, error_type=type(exc).__name__)
         return False
     finally:
         if owns_session:
@@ -301,10 +657,8 @@ async def _send_whatsapp_owner_payload(
 
 
 async def notify_owner_text(message_text: str, session: Any = None) -> bool:
-    """Best-effort WhatsApp text alert to OWNER_PHONE (for complaints/refunds/callbacks)."""
     owner_phone = os.getenv("OWNER_PHONE", "").strip()
     if not owner_phone:
-        logger.info("OWNER_PHONE not set; owner alert logged locally only.")
         return False
     body = {
         "messaging_product": "whatsapp",
@@ -315,25 +669,16 @@ async def notify_owner_text(message_text: str, session: Any = None) -> bool:
     return await _send_whatsapp_owner_payload(body, session=session)
 
 
-async def notify_owner_whatsapp(
-    order: dict[str, Any],
-    session: Any = None,
-) -> bool:
-    """Send the shop owner a WhatsApp order alert if Meta's rules allow it."""
+async def notify_owner_whatsapp(order: dict[str, Any], session: Any = None) -> bool:
     owner_phone = os.getenv("OWNER_PHONE", "").strip()
     template_name = os.getenv("WHATSAPP_OWNER_TEMPLATE_NAME", "").strip()
     template_lang = os.getenv("WHATSAPP_OWNER_TEMPLATE_LANG", "en").strip() or "en"
-
     if not owner_phone:
-        logger.info("OWNER_PHONE not set; order logged locally without WhatsApp alert.")
         return False
 
-    items_text = ", ".join(
-        f"{item['qty']}x {item['name']}" for item in order.get("items", [])
-    )
+    items_text = ", ".join(f"{item['qty']}x {item['name']}" for item in order.get("items", []))
     notes_text = "; ".join(str(n) for n in (order.get("notes") or []))
     note_line = f"\nNotes: {notes_text}" if notes_text else ""
-
     summary = (
         f"New order {order.get('order_id', '')} for {order.get('business_name', 'shop')}:\n"
         f"Items: {items_text}\n"
@@ -341,8 +686,7 @@ async def notify_owner_whatsapp(
         f"(delivery: {order.get('delivery_area', '')}, fee: {order.get('delivery_fee', 0)})\n"
         f"Customer: {order.get('name', 'unknown')}\n"
         f"Address: {order.get('address', 'unknown')}\n"
-        f"Caller: {mask_phone(order.get('caller_number'))}"
-        f"{note_line}"
+        f"Caller: {mask_phone(order.get('caller_number'))}{note_line}"
     )
 
     if template_name:
@@ -359,10 +703,7 @@ async def notify_owner_whatsapp(
                         "parameters": [
                             {"type": "text", "text": order.get("name", "unknown")},
                             {"type": "text", "text": items_text},
-                            {
-                                "type": "text",
-                                "text": f"{order.get('total')} {order.get('currency', '')}",
-                            },
+                            {"type": "text", "text": f"{order.get('total')} {order.get('currency', '')}"},
                             {"type": "text", "text": order.get("address", "unknown")},
                         ],
                     }
@@ -376,5 +717,4 @@ async def notify_owner_whatsapp(
             "type": "text",
             "text": {"body": summary},
         }
-
     return await _send_whatsapp_owner_payload(body, session=session)
