@@ -252,7 +252,7 @@ async def verify_whatsapp_webhook(request: Request):
                 params=params,
                 expected_verification_token=expected_token,
             )
-            return result
+            return PlainTextResponse(str(result))
         except ValueError:
             raise HTTPException(status_code=403, detail="Verification failed")
 
@@ -282,29 +282,50 @@ async def whatsapp_webhook(request: Request):
     payload = await request.json()
     connect_calls = _extract_connect_calls(payload)
 
-    # Enforce MAX_CONCURRENT_CALLS BEFORE WhatsAppClient accepts the call.
-    reserved = False
-    if connect_calls:
-        reserved = await call_manager.try_reserve()
-        if not reserved:
-            for call_id, caller in connect_calls:
-                logger.warning(
-                    "MAX_CONCURRENT_CALLS (%d) reached; rejecting call %s from %s via WhatsApp API.",
-                    call_manager.max_calls,
-                    call_id,
-                    mask_phone(caller),
-                )
-                try:
-                    await whatsapp_api.reject_call_to_whatsapp(call_id)
-                except Exception as exc:
-                    logger.error("Failed to reject excess call %s: %s", call_id, type(exc).__name__)
-            return JSONResponse({"status": "busy", "rejected": len(connect_calls)})
+    # Enforce MAX_CONCURRENT_CALLS per incoming connect call BEFORE WhatsAppClient accepts any.
+    reserved_count = 0
+    rejected_ids: set[str] = set()
+    for call_id, caller in connect_calls:
+        if await call_manager.try_reserve():
+            reserved_count += 1
+        else:
+            rejected_ids.add(call_id)
+            logger.warning(
+                "MAX_CONCURRENT_CALLS (%d) reached; rejecting call %s from %s via WhatsApp API.",
+                call_manager.max_calls,
+                call_id,
+                mask_phone(caller),
+            )
+            try:
+                await whatsapp_api.reject_call_to_whatsapp(call_id)
+            except Exception as exc:
+                logger.error("Failed to reject excess call %s: %s", call_id, type(exc).__name__)
 
-    promoted = False
+    if rejected_ids:
+        # Remove rejected connect events so WhatsAppClient never accepts them.
+        remaining_events = False
+        for entry in payload.get("entry") or []:
+            for change in entry.get("changes") or []:
+                value = change.get("value") or {}
+                calls = value.get("calls")
+                if isinstance(calls, list):
+                    value["calls"] = [
+                        c for c in calls
+                        if not (c.get("event") == "connect" and str(c.get("id")) in rejected_ids)
+                    ]
+                    if value["calls"]:
+                        remaining_events = True
+                if value.get("messages") or value.get("statuses"):
+                    remaining_events = True
+
+        if not remaining_events and reserved_count == 0:
+            return JSONResponse({"status": "busy", "rejected": len(rejected_ids)})
+
+    promoted_count = 0
 
     async def _callback_wrapper(connection: SmallWebRTCConnection, call: WhatsAppConnectCall) -> None:
-        nonlocal promoted
-        promoted = True
+        nonlocal promoted_count
+        promoted_count += 1
         await _on_whatsapp_connection(connection, call)
 
     try:
@@ -316,10 +337,11 @@ async def whatsapp_webhook(request: Request):
             sha256_signature=signature,
         )
     finally:
-        if reserved and not promoted:
+        unpromoted = reserved_count - promoted_count
+        for _ in range(max(0, unpromoted)):
             await call_manager.release_reservation()
 
-    return JSONResponse({"status": "ok"})
+    return JSONResponse({"status": "ok", "rejected": len(rejected_ids)})
 
 
 # ---------------------------------------------------------------------------

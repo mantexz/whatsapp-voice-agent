@@ -21,8 +21,10 @@ os.environ.setdefault("OMP_NUM_THREADS", "4")
 os.environ.setdefault("MKL_NUM_THREADS", "4")
 
 import asyncio
+import io
 import logging
 import time
+import wave
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -60,6 +62,8 @@ from pipecat.services.whisper.stt import WhisperSTTService
 from pipecat.transports.base_transport import TransportParams
 from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
 from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
+from pipecat.turns.user_start import VADUserTurnStartStrategy
+from pipecat.turns.user_turn_strategies import UserTurnStrategies
 
 from prompt import build_system_prompt
 from utils.order_parser import calculate_order
@@ -176,6 +180,32 @@ class AppResources:
 # Subclassed Pipecat services tuned for 4 vCPU latency and timing logs
 # ---------------------------------------------------------------------------
 
+def _audio_bytes_to_float32(audio: bytes) -> np.ndarray:
+    """Convert WAV-wrapped or raw int16 PCM audio bytes into mono float32 [-1, 1].
+
+    Pipecat's SegmentedSTTService wraps utterances in a WAV container (RIFF header),
+    whereas direct PCM callers pass raw int16 samples. Handle both safely.
+    """
+    if audio.startswith(b"RIFF"):
+        with wave.open(io.BytesIO(audio), "rb") as wf:
+            pcm_bytes = wf.readframes(wf.getnframes())
+            channels = wf.getnchannels()
+            sample_width = wf.getsampwidth()
+        if sample_width == 2:
+            samples = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+        elif sample_width == 4:
+            samples = np.frombuffer(pcm_bytes, dtype=np.int32).astype(np.float32) / 2147483648.0
+        elif sample_width == 1:
+            samples = (np.frombuffer(pcm_bytes, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+        else:
+            raise ValueError(f"Unsupported WAV sample width: {sample_width} bytes")
+        if channels > 1:
+            samples = samples.reshape(-1, channels).mean(axis=1)
+        return samples
+
+    return np.frombuffer(audio, dtype=np.int16).astype(np.float32) / 32768.0
+
+
 class CPUWhisperSTTService(WhisperSTTService):
     """WhisperSTTService subclass exposing cpu_threads, beam_size, and vad_filter.
 
@@ -204,10 +234,14 @@ class CPUWhisperSTTService(WhisperSTTService):
             settings=WhisperSTTService.Settings(model="base"),
             **kwargs,
         )
-        # Attach preloaded model immediately; prevents lazy reload inside _load().
+        # Ensure the preloaded model is attached even if super().__init__ deferred _load().
         self._model = preloaded_model
 
     def _load(self) -> None:
+        # Check _preloaded_model FIRST so super().__init__() never loads Whisper twice.
+        if getattr(self, "_preloaded_model", None) is not None:
+            self._model = self._preloaded_model
+            return
         if self._model is not None:
             return
         from faster_whisper import WhisperModel
@@ -226,7 +260,12 @@ class CPUWhisperSTTService(WhisperSTTService):
             return
 
         t0 = time.perf_counter()
-        audio_float = np.frombuffer(audio, dtype=np.int16).astype(np.float32) / 32768.0
+        try:
+            audio_float = _audio_bytes_to_float32(audio)
+        except Exception as exc:
+            logger.exception("Failed to decode STT audio buffer: %s", exc)
+            yield ErrorFrame("Sorry, I had trouble hearing that.")
+            return
 
         def _transcribe() -> str:
             segments, _info = self._model.transcribe(
@@ -278,7 +317,7 @@ class LocalPiperTTSService(TTSService):
     def can_generate_metrics(self) -> bool:
         return True
 
-    async def run_tts(self, text: str) -> AsyncGenerator[Frame | None, None]:
+    async def run_tts(self, text: str, context_id: str = "") -> AsyncGenerator[Frame | None, None]:
         t0 = time.perf_counter()
         cleaned = text.strip()
         if not cleaned:
@@ -702,7 +741,14 @@ async def run_bot(
     )
     user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
         context,
-        user_params=LLMUserAggregatorParams(vad_analyzer=vad_analyzer),
+        user_params=LLMUserAggregatorParams(
+            vad_analyzer=vad_analyzer,
+            # Pipecat 1.x configures interruptions on user turn start strategies
+            # (PipelineParams.allow_interruptions was removed in 1.0+).
+            user_turn_strategies=UserTurnStrategies(
+                start=[VADUserTurnStartStrategy(enable_interruptions=True)]
+            ),
+        ),
     )
 
     # Required pipeline order:
@@ -723,7 +769,6 @@ async def run_bot(
     task = PipelineTask(
         pipeline,
         params=PipelineParams(
-            allow_interruptions=True,
             enable_metrics=True,
             enable_usage_metrics=True,
         ),
