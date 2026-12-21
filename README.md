@@ -1,10 +1,10 @@
 # voice-shop-agent
 
-Open-source, CPU-only real-time AI voice agent that answers **WhatsApp voice calls**, takes orders, confirms items and totals using deterministic Python math, asks for the caller's name and address, and saves confirmed orders to `data/orders.jsonl`.
+Open-source, CPU-only real-time AI voice agent that answers **WhatsApp voice calls**, takes orders with deterministic Python math, answers any business question from a single YAML knowledge base, handles complaints/refunds/cancellations/order status, and saves records to `data/*.jsonl`.
 
-Nothing about any specific business, town, country, or currency is hard-coded in Python. Each shop runs its own copy with its own `.env` keys and edits **one YAML file** to change business name, agent name, gender, personality, voice, scripts, menu, and delivery rules.
+Nothing about any specific business, town, country, or currency is hard-coded in Python. Each shop runs its own copy with its own `.env` keys and edits **`personas/active_persona.yaml`** (agent identity, voice, tone, scripts, menu, delivery) and **`knowledge/business.yaml`** (shop info, detailed catalog, payments, offers, policies, FAQ) with no code changes.
 
-> **Licence:** `GPL-3.0-or-later` (required because it depends on Piper / `piper1-gpl`, which is GPL-3.0). See [LICENSE](LICENSE) and [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for third-party licences and voice dataset attributions (including the **CC BY 4.0** attribution for `en_GB-cori-medium`).
+> **Licence:** `GPL-3.0-or-later` (required because it depends on Piper / `piper1-gpl`, which is GPL-3.0). See the verbatim [LICENSE](LICENSE) (GNU GPLv3), [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) (third-party licences and **CC BY 4.0** attribution for `en_GB-cori-medium`), and [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ---
 
@@ -60,7 +60,7 @@ To reuse `voice-shop-agent` for a **Pharmacy, Salon, Grocery, Hardware, Bakery, 
 Every business owner running their own copy is responsible for:
 1. **Your own accounts & keys:** Use your own Meta WhatsApp Business account, Groq API key, domain, and server. Never share keys or commit `.env`.
 2. **AI disclosure:** Clearly inform callers (in your greeting script or business profile) that they are speaking to an AI assistant if required in your region.
-3. **Data protection:** `data/orders.jsonl` and `data/callbacks.jsonl` store caller phone numbers, names, and delivery addresses. Secure your server, restrict access, back up/delete records according to local privacy law, and never expose `data/` publicly.
+3. **Data protection:** `data/orders.jsonl`, `data/complaints.jsonl`, `data/refunds.jsonl`, and `data/callbacks.jsonl` store caller phone numbers, names, and delivery addresses. Secure your server, restrict access, back up/delete records according to local privacy law, and never expose `data/` publicly.
 4. **Voice attribution:** If you use the default Rani voice (`en_GB-cori-medium`), retain the CC BY 4.0 attribution for Hi-Fi TTS reader 92 (Cori Samuel) listed in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
 
 ---
@@ -91,8 +91,13 @@ Every business owner running their own copy is responsible for:
    cp .env.example .env
    ```
    Fill in `GROQ_API_KEY` (and Meta credentials when ready for WhatsApp).
-5. **Run component tests:**
+5. **Run tests:**
    ```bash
+   # Fast offline checks (no models or API key required):
+   python -m py_compile bot.py server.py
+   python test.py --persona --order --business
+
+   # Full suite (includes local TTS, STT, and Groq API):
    python test.py
    ```
 6. **Optional — talk to your agent in a browser (no WhatsApp account needed):**
@@ -196,13 +201,78 @@ Kasun's voice (`en_US-joe-medium`), greeting, humour, and speaking style take ef
 | `WHATSAPP_PHONE_NUMBER_ID` | *(required for WA)* | Meta business phone number ID |
 | `WHATSAPP_APP_SECRET` | *(required for WA)* | Used to verify `X-Hub-Signature-256` webhooks |
 | `WHATSAPP_WEBHOOK_VERIFICATION_TOKEN` | *(required for WA)* | Token matched on `GET /whatsapp` |
-| `OWNER_PHONE` | *(blank)* | Optional owner WhatsApp number for order alerts |
+| `OWNER_PHONE` | *(blank)* | Optional owner WhatsApp number for order/complaint/refund/callback alerts |
 | `WHATSAPP_OWNER_TEMPLATE_NAME` | *(blank)* | Approved Meta template name for alerts outside the 24h window |
+| `WHATSAPP_OWNER_TEMPLATE_LANG` | `en` | Language code for the owner WhatsApp template |
 | `ACTIVE_PERSONA` | `personas/active_persona.yaml` | Path to active YAML persona |
+| `BUSINESS_KNOWLEDGE` | `knowledge/business.yaml` | Path to single-source-of-truth business YAML |
 | `MAX_CONCURRENT_CALLS` | `1` | Max simultaneous calls (extras rejected via WA API) |
 | `OMP_NUM_THREADS` / `MKL_NUM_THREADS` | `4` | CPU thread cap for CTranslate2 / ONNX Runtime |
+| `MODELS_DIR` / `DATA_DIR` | `models` / `data` | Directories for downloaded models and runtime JSONL logs |
+| `HOST` / `PORT` / `LOG_LEVEL` | `0.0.0.0` / `8000` / `INFO` | Server bind address, port, and logging verbosity |
+| `DOMAIN` | `localhost` | Public domain for automatic Caddy HTTPS in Docker |
 | `STUN_URL` / `TURN_*` | Google STUN | ICE servers for WebRTC media |
 | `ENABLE_BROWSER_MODE` | `false` | Expose `/browser` and `/api/offer` for local testing |
+
+### Business Knowledge Schema (`knowledge/business.yaml`)
+
+All 7 sections are validated at startup (generic field names work for any shop type):
+- `shop`: `name`, `owner_name`, `phone`, `whatsapp`, `address`, `google_map_link`, `timezone`, `opening_hours` (`monday_sunday`, `friday_prayer_break`, `holidays`), `delivery_hours`/`service_hours`, `pickup_available`, `dine_in_available`, `parking`
+- `catalog_detailed`: list of `{name, price, aliases?, details, spicy_level, allergens, prep_time, portion, available, out_of_stock, customizable[]}`
+- `delivery_or_service`: `free_area`, `extra_area`, `extra_fee`, `areas_we_deliver[]`, `areas_we_dont_deliver[]`, `min_order_for_delivery`, `delivery_time_minutes`
+- `payments`: `methods[]`, `cod_available`, `card_on_delivery`, `bank_details`, `advance_payment_needed`
+- `offers`: `current_offer`, `promo_codes[]`, `loyalty`
+- `policies`: `complaint`, `refund`, `cancel`, `cancel_window_minutes`, `order_change`, `order_change_window_minutes`, `late_delivery`, `hygiene`, `allergens_policy`
+- `faq`: list of `{q, a}` entries
+
+> Keep item names, prices, and delivery fees synchronized between `personas/active_persona.yaml` and `knowledge/business.yaml`.
+
+### Project Structure
+
+```text
+bot.py                      # Pipecat pipeline, preloaded CPU STT/TTS, Groq LLM, 13 tools
+server.py                   # FastAPI webhook (/whatsapp, /health, optional /browser)
+prompt.py                   # build_system_prompt(persona, business)
+download_models.py          # Downloads Whisper base + Piper voices + MODEL_CARD checks
+test.py                     # --persona, --order, --business, --tts, --stt, --groq, --browser
+personas/                   # Rani, Kasun, Nimal, and active_persona.yaml
+knowledge/business.yaml     # Single source of truth for shop details & policies
+utils/personality_manager.py# Persona & knowledge loader/validator/switcher
+utils/order_parser.py       # Deterministic menu matching & order math
+utils/business_tools.py     # Pure-Python business knowledge & order-policy helpers
+utils/storage.py            # JSONL persistence (orders/complaints/refunds/callbacks) + alerts
+static/browser_test.html    # Local SmallWebRTC browser test UI
+scripts/auto-commit.sh      # Helper script to stage, commit, and push updates
+.github/workflows/          # GitHub Actions CI running offline checks on push
+Dockerfile, docker-compose.yml, Caddyfile
+LICENSE, THIRD_PARTY_LICENSES.md, CONTRIBUTING.md
+```
+
+---
+
+## Known Notes & Current Limitations
+
+- **Default fallback phrasing:** Some default fallback messages in `prompt.py` and `utils/business_tools.py` use Sri Lankan Singlish (matching the demo shop); adjust them if deploying in another language/region.
+- **Public holidays:** `check_open_status()` automatically checks daily hours and the Friday prayer break, while holiday dates (e.g., Poya Day) are returned as text for the agent to mention.
+- **Order lookup safety:** Calling `get_order_status()` with a name only can be ambiguous for common names; prefer `order_id` or the caller's phone digits (only the last 4 digits are returned).
+- **LLM input budget:** Full business context + 13 tool schemas add ~2,400–2,800 input tokens per turn; monitor Groq rate limits (`429`) and TTFT latency.
+- **CI:** [.github/workflows/auto-commit.yml](.github/workflows/auto-commit.yml) runs `python -m py_compile bot.py server.py` and `python test.py --persona --order --business` on every push to `main`.
+
+---
+
+## Licence Notice
+
+```text
+voice-shop-agent
+Copyright (C) 2026  Chehan Mendiya and voice-shop-agent contributors
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+```
+
+The verbatim GNU GPLv3 text is stored unmodified in [LICENSE](LICENSE). See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for dependencies and voice model attributions.
 
 ### Persona YAML Schema (`personas/*.yaml`)
 
