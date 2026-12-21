@@ -74,8 +74,9 @@ from utils.business_tools import (
     get_offer_info,
     get_order_status,
     get_product_detail,
+    submit_complaint_async,
+    submit_refund_async,
     update_saved_order_for_caller_sync,
-    verify_order_ownership_sync,
 )
 from utils.llm_provider import (
     DEFAULT_GROQ_MODEL,
@@ -105,9 +106,7 @@ from utils.storage import (
     notify_owner_text,
     notify_owner_whatsapp,
     save_callback_request,
-    save_complaint,
     save_order,
-    save_refund,
 )
 
 logger = logging.getLogger(__name__)
@@ -938,76 +937,33 @@ def _register_order_tools(
         cust_name = str(params.arguments.get("customer_name", "")).strip()
         issue = str(params.arguments.get("issue", "")).strip()
         raw_order_id = str(params.arguments.get("order_id", "")).strip()
-
-        verified_order_id = ""
-        if raw_order_id:
-            owned = await asyncio.to_thread(verify_order_ownership_sync, caller_number, raw_order_id)
-            if owned is None:
-                log_event(logger, "complaint_order_unverified")
-                await params.result_callback({"logged": False, "found": False, "message": "Order not found."})
-                return
-            verified_order_id = str(owned["order_id"])
-
-        await save_complaint(
-            customer_name=cust_name,
-            phone=caller_number,
-            issue=issue,
-            order_id=verified_order_id,
-            persona_id=persona["persona_id"],
-        )
-        await save_callback_request(
+        result = await submit_complaint_async(
             caller_number=caller_number,
-            reason=f"complaint:{issue[:120]}",
+            customer_name=cust_name,
+            issue=issue,
+            order_id=raw_order_id,
+            business=business,
             persona_id=persona["persona_id"],
-            notes=f"order_id={verified_order_id}" if verified_order_id else None,
+            business_name=persona["business_name"],
+            http_session=http_session,
         )
-        await notify_owner_text(
-            f"COMPLAINT ({persona['business_name']}): order={verified_order_id or 'n/a'}, "
-            f"caller={mask_phone(caller_number)}, issue={issue[:200]}",
-            session=http_session,
-        )
-        await params.result_callback(
-            {
-                "logged": True,
-                "callback_scheduled": True,
-                "complaint_policy": policies.get("complaint", ""),
-                "late_delivery_policy": policies.get("late_delivery", ""),
-                "message": "Complaint logged. Owner will call you back in 10 minutes.",
-            }
-        )
+        log_event(logger, "complaint_attempt", logged=bool(result.get("logged")))
+        await params.result_callback(result)
 
     async def handle_request_refund(params: FunctionCallParams) -> None:
         raw_order_id = str(params.arguments.get("order_id", "")).strip()
         reason = str(params.arguments.get("reason", "")).strip()
-
-        verified_order_id = ""
-        if raw_order_id:
-            owned = await asyncio.to_thread(verify_order_ownership_sync, caller_number, raw_order_id)
-            if owned is None:
-                log_event(logger, "refund_order_unverified")
-                await params.result_callback({"logged": False, "found": False, "message": "Order not found."})
-                return
-            verified_order_id = str(owned["order_id"])
-
-        await save_refund(
-            order_id=verified_order_id,
-            reason=reason,
+        result = await submit_refund_async(
             caller_number=caller_number,
+            reason=reason,
+            order_id=raw_order_id,
+            business=business,
             persona_id=persona["persona_id"],
+            business_name=persona["business_name"],
+            http_session=http_session,
         )
-        await notify_owner_text(
-            f"REFUND REQUEST ({persona['business_name']}): order={verified_order_id or 'n/a'}, "
-            f"caller={mask_phone(caller_number)}, reason={reason[:200]}",
-            session=http_session,
-        )
-        await params.result_callback(
-            {
-                "logged": True,
-                "order_id": verified_order_id,
-                "refund_policy": policies.get("refund", ""),
-                "message": "Refund request logged. Owner will call you within 1 hour.",
-            }
-        )
+        log_event(logger, "refund_attempt", logged=bool(result.get("logged")))
+        await params.result_callback(result)
 
     async def handle_human_callback(params: FunctionCallParams) -> None:
         reason = str(params.arguments.get("reason", "caller_requested_human")).strip()

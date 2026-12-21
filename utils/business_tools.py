@@ -8,6 +8,7 @@ caller number; never exposes full phone numbers or another customer's order).
 
 from __future__ import annotations
 
+import asyncio
 import re
 from datetime import datetime, timezone
 from typing import Any
@@ -18,7 +19,11 @@ from utils.storage import (
     find_orders_for_caller_sync,
     mask_phone,
     normalize_caller_number,
+    notify_owner_text,
+    save_callback_request,
+    save_complaint,
     save_complaint_sync,
+    save_refund,
     save_refund_sync,
     update_order_record_sync,
 )
@@ -546,4 +551,105 @@ def record_refund_sync(
         "order_id": clean_order_id,
         "refund_policy": policies.get("refund", ""),
         "message": "Refund request logged. The owner will call you back within 1 hour.",
+    }
+
+
+async def submit_complaint_async(
+    *,
+    caller_number: str | None,
+    customer_name: str,
+    issue: str,
+    order_id: str = "",
+    business: dict[str, Any] | None = None,
+    persona_id: str | None = None,
+    business_name: str = "shop",
+    http_session: Any = None,
+    notify_fn: Any = None,
+) -> dict[str, Any]:
+    """Validate ownership (if order_id given), save complaint + callback, and notify owner.
+
+    When `order_id` is supplied and missing/foreign/unusable, fails closed BEFORE
+    writing any complaint or callback or sending any owner alert.
+    """
+    clean_order_id = (order_id or "").strip()
+    verified_order_id = ""
+    if clean_order_id:
+        owned = await asyncio.to_thread(verify_order_ownership_sync, caller_number, clean_order_id)
+        if owned is None:
+            return {"logged": False, "found": False, "message": "Order not found."}
+        verified_order_id = str(owned["order_id"])
+
+    active_caller = caller_number or "unknown"
+    await save_complaint(
+        customer_name=customer_name,
+        phone=active_caller,
+        issue=issue,
+        order_id=verified_order_id,
+        persona_id=persona_id,
+    )
+    await save_callback_request(
+        caller_number=active_caller,
+        reason=f"complaint:{issue[:120]}",
+        persona_id=persona_id,
+        notes=f"order_id={verified_order_id}" if verified_order_id else None,
+    )
+    alert = notify_fn or notify_owner_text
+    await alert(
+        f"COMPLAINT ({business_name}): order={verified_order_id or 'n/a'}, "
+        f"caller={mask_phone(active_caller)}, issue={issue[:200]}",
+        session=http_session,
+    )
+    policies = (business or {}).get("policies") or {}
+    return {
+        "logged": True,
+        "callback_scheduled": True,
+        "complaint_policy": policies.get("complaint", ""),
+        "late_delivery_policy": policies.get("late_delivery", ""),
+        "message": "Complaint logged. Owner will call you back in 10 minutes.",
+    }
+
+
+async def submit_refund_async(
+    *,
+    caller_number: str | None,
+    reason: str,
+    order_id: str = "",
+    business: dict[str, Any] | None = None,
+    persona_id: str | None = None,
+    business_name: str = "shop",
+    http_session: Any = None,
+    notify_fn: Any = None,
+) -> dict[str, Any]:
+    """Validate ownership (if order_id given), save refund request, and notify owner.
+
+    When `order_id` is supplied and missing/foreign/unusable, fails closed BEFORE
+    writing any refund record or sending any owner alert.
+    """
+    clean_order_id = (order_id or "").strip()
+    verified_order_id = ""
+    if clean_order_id:
+        owned = await asyncio.to_thread(verify_order_ownership_sync, caller_number, clean_order_id)
+        if owned is None:
+            return {"logged": False, "found": False, "message": "Order not found."}
+        verified_order_id = str(owned["order_id"])
+
+    active_caller = caller_number or "unknown"
+    await save_refund(
+        order_id=verified_order_id,
+        reason=reason,
+        caller_number=active_caller,
+        persona_id=persona_id,
+    )
+    alert = notify_fn or notify_owner_text
+    await alert(
+        f"REFUND REQUEST ({business_name}): order={verified_order_id or 'n/a'}, "
+        f"caller={mask_phone(active_caller)}, reason={reason[:200]}",
+        session=http_session,
+    )
+    policies = (business or {}).get("policies") or {}
+    return {
+        "logged": True,
+        "order_id": verified_order_id,
+        "refund_policy": policies.get("refund", ""),
+        "message": "Refund request logged. Owner will call you within 1 hour.",
     }

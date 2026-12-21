@@ -96,7 +96,7 @@ Every business owner running their own copy is responsible for:
    ```bash
    cp .env.example .env
    ```
-   Fill in `GROQ_API_KEY` (and Meta credentials when ready for WhatsApp).
+   Fill in your LLM provider key (default: `GROQ_API_KEY`, or `LLM_PROVIDER`/`LLM_BASE_URL`/`LLM_API_KEY`/`LLM_MODEL` for any OpenAI-compatible API) and Meta credentials when ready for WhatsApp.
 5. **Run tests:**
    ```bash
    # Fast offline checks (no models or API key required):
@@ -201,8 +201,12 @@ Kasun's voice (`en_US-joe-medium`), greeting, humour, and speaking style take ef
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `GROQ_API_KEY` | *(required)* | Groq API key for `openai/gpt-oss-20b` |
-| `GROQ_MODEL` | `openai/gpt-oss-20b` | Groq chat model ID |
+| `LLM_PROVIDER` | `groq` | Active LLM adapter (`groq` or `openai_compatible`) |
+| `LLM_MODEL` | `openai/gpt-oss-20b` | Streaming, tool-capable chat model ID |
+| `LLM_API_KEY` | *(falls back to `GROQ_API_KEY`)* | API key for the active LLM provider |
+| `LLM_BASE_URL` | *(Groq default)* | Required for `openai_compatible` (e.g. `https://api.openai.com/v1`) |
+| `GROQ_API_KEY` | *(backward-compatible default)* | Used when `LLM_PROVIDER=groq` and `LLM_API_KEY` is unset |
+| `GROQ_MODEL` | `openai/gpt-oss-20b` | Used when `LLM_PROVIDER=groq` and `LLM_MODEL` is unset |
 | `WHATSAPP_TOKEN` | *(required for WA)* | Meta WhatsApp Cloud API access token |
 | `WHATSAPP_PHONE_NUMBER_ID` | *(required for WA)* | Meta business phone number ID |
 | `WHATSAPP_APP_SECRET` | *(required for WA)* | Used to verify `X-Hub-Signature-256` webhooks |
@@ -220,7 +224,7 @@ Kasun's voice (`en_US-joe-medium`), greeting, humour, and speaking style take ef
 | `STUN_URL` / `TURN_*` | Google STUN | ICE servers for WebRTC media |
 | `ENABLE_BROWSER_MODE` | `false` | Expose `/browser` and `/api/offer` for local testing (keep `false` in production) |
 | `BROWSER_ACCESS_TOKEN` | *(blank)* | Required token for `/browser` and `/api/offer` on non-loopback hosts |
-| `READINESS_CHECK_REMOTE` | `false` | When `true`, `/ready` probes Groq reachability (cached 30s) |
+| `READINESS_CHECK_REMOTE` | `false` | When `true`, `/ready` probes the active LLM provider's `/models` URL (cached 30s) |
 | `DATA_RETENTION_DAYS` | `90` | Default retention window for `prune_old_records()` |
 
 ### Business Knowledge Schema (`knowledge/business.yaml`)
@@ -255,7 +259,7 @@ The call pipeline and 13 business tools do not depend on a single LLM vendor. Co
 
 ### Health Endpoints
 - **`GET /health` (liveness):** Returns HTTP `200 {"status": "ok"}` while the server process is alive (used by Docker `HEALTHCHECK` so a transient API blip doesn't drop an active call).
-- **`GET /ready` (readiness):** Checks loaded models/YAML, SQLite health, `GROQ_API_KEY`, optional Groq remote reachability (`READINESS_CHECK_REMOTE=true`), call capacity, and observability counters (`calls_started`, `calls_rejected`, `duplicate_webhooks`, `tool_failures`, `llm_failures`, `storage_failures`). Returns HTTP **`503`** (`status: "not_ready"`) if anything required is missing.
+- **`GET /ready` (readiness):** Checks loaded models/YAML, SQLite health, active LLM provider config (`llm_provider`, `llm_model`, `llm_configured`), optional remote reachability (`llm_remote` when `READINESS_CHECK_REMOTE=true`), call capacity, and observability counters (`calls_started`, `calls_rejected`, `duplicate_webhooks`, `tool_failures`, `llm_failures`, `storage_failures`). Returns HTTP **`503`** (`status: "not_ready"`) if anything required is missing.
 
 ### Project Structure
 
@@ -285,7 +289,7 @@ LICENSE, THIRD_PARTY_LICENSES.md, CONTRIBUTING.md
 - **Default fallback phrasing:** Some default fallback messages in `prompt.py` and `utils/business_tools.py` use Sri Lankan Singlish (matching the demo shop); adjust them if deploying in another language/region.
 - **Public holidays:** `check_open_status()` automatically checks daily hours and the Friday prayer break, while holiday dates (e.g., Poya Day) are returned as text for the agent to mention.
 - **Order ownership authorization:** ALL existing-order tools (`get_order_status`, `cancel_order`, `update_order` with `order_id`, `save_order_note` with `order_id`, and order-specific `log_complaint` / `request_refund`) verify ownership strictly in SQL using the normalized active WhatsApp caller number (`caller_number_norm`). An `order_id` only selects among that caller's own orders — names, phone suffixes, and foreign order IDs never grant access, unusable caller identities fail closed, mutations verify ownership in the same transaction, and missing/unauthorized lookups return the same generic `"Order not found."` response. When a caller has multiple orders and omits `order_id`, `get_order_status()` returns only their most recent order.
-- **LLM input budget:** Full business context + 13 tool schemas add ~2,400–2,800 input tokens per turn; monitor Groq rate limits (`429`) and TTFT latency.
+- **LLM input budget:** Full business context + 13 tool schemas add ~2,400–2,800 input tokens per turn; monitor active LLM provider rate limits (`429`) and TTFT latency.
 - **CI:** [.github/workflows/auto-commit.yml](.github/workflows/auto-commit.yml) runs `python -m py_compile bot.py server.py` and `python test.py --persona --order --business` on every push to `main`.
 
 ---
@@ -323,7 +327,7 @@ Every file **must** define all fields (validated strictly at startup):
 
 ### Estimated Running Costs (~1 hour of calls/day, 1 concurrent call)
 - **STT (Faster-Whisper base) & TTS (Piper):** **$0** (runs locally on CPU)
-- **LLM (Groq `openai/gpt-oss-20b`):** Very low / free-tier eligible for light usage (check current Groq pricing & rate limits)
+- **LLM (default: Groq `openai/gpt-oss-20b`):** Very low / free-tier eligible for light usage (pricing & rate limits vary by chosen LLM provider)
 - **VPS (4 vCPU, 4 GB RAM, CPU-only):** Typical budget cloud VPS
 - **Meta WhatsApp Calling:** Check current Meta Cloud API Calling & template pricing for your country; free-form owner alerts only succeed inside Meta's 24-hour customer service window (otherwise an approved template is logged/required).
 

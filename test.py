@@ -61,6 +61,8 @@ from utils.business_tools import (
     get_product_detail,
     record_complaint_sync,
     record_refund_sync,
+    submit_complaint_async,
+    submit_refund_async,
     update_saved_order_for_caller_sync,
 )
 from utils.observability import (
@@ -463,6 +465,94 @@ def test_business() -> str:
             )
             assert ref["logged"] is True and "24 hours" in ref["refund_policy"]
             assert len(list_refunds_sync()) == 2
+            # Async complaint/refund handler path: unauthorized requests create ZERO records,
+            # ZERO callbacks, and send ZERO owner notifications!
+            async def _check_async_complaint_refund() -> None:
+                alerts: list[str] = []
+
+                async def _mock_notify(msg: str, session=None) -> bool:
+                    alerts.append(msg)
+                    return True
+
+                c_before = len(list_complaints_sync())
+                r_before = len(list_refunds_sync())
+                cb_before = len(list_callbacks_sync())
+
+                for bad_caller, target_oid in (
+                    ("+94771234567", "ORD-OLD002"),  # foreign order
+                    ("+94771234567", "ORD-NOPE99"),  # nonexistent order
+                    ("", "ORD-NEW001"),              # missing caller identity
+                    ("unknown", "ORD-NEW001"),       # unusable caller identity
+                    ("browser-test", "ORD-NEW001"),  # synthetic caller identity
+                ):
+                    res_c = await submit_complaint_async(
+                        caller_number=bad_caller,
+                        customer_name="Amal",
+                        issue="Cold food",
+                        order_id=target_oid,
+                        business=business,
+                        notify_fn=_mock_notify,
+                    )
+                    res_r = await submit_refund_async(
+                        caller_number=bad_caller,
+                        reason="Missing item",
+                        order_id=target_oid,
+                        business=business,
+                        notify_fn=_mock_notify,
+                    )
+                    assert res_c == generic_not_logged
+                    assert res_r == generic_not_logged
+
+                # Zero side effects on all unauthorized calls
+                assert len(list_complaints_sync()) == c_before
+                assert len(list_refunds_sync()) == r_before
+                assert len(list_callbacks_sync()) == cb_before
+                assert alerts == []
+
+                # Valid owned complaint & refund DO save, create callback, and alert owner
+                ok_c = await submit_complaint_async(
+                    caller_number="+94771234567",
+                    customer_name="Amal",
+                    issue="Arrived cold",
+                    order_id="ORD-NEW001",
+                    business=business,
+                    notify_fn=_mock_notify,
+                )
+                assert ok_c["logged"] is True and ok_c["callback_scheduled"] is True
+                ok_r = await submit_refund_async(
+                    caller_number="+94771234567",
+                    reason="Missing coke",
+                    order_id="ORD-NEW001",
+                    business=business,
+                    notify_fn=_mock_notify,
+                )
+                assert ok_r["logged"] is True and ok_r["order_id"] == "ORD-NEW001"
+
+                # General complaint & refund WITHOUT order_id continue to work
+                gen_c = await submit_complaint_async(
+                    caller_number="+94771234567",
+                    customer_name="Amal",
+                    issue="Parking light out",
+                    order_id="",
+                    business=business,
+                    notify_fn=_mock_notify,
+                )
+                gen_r = await submit_refund_async(
+                    caller_number="+94771234567",
+                    reason="General refund query",
+                    order_id="",
+                    business=business,
+                    notify_fn=_mock_notify,
+                )
+                assert gen_c["logged"] is True and gen_r["logged"] is True
+                assert len(list_complaints_sync()) == c_before + 2
+                assert len(list_refunds_sync()) == r_before + 2
+                assert len(list_callbacks_sync()) == cb_before + 2
+                assert len(alerts) == 4
+                # Privacy: owner alerts never contain raw full caller phone number
+                assert all("+94771234567" not in a for a in alerts)
+
+            asyncio.run(_check_async_complaint_refund())
         finally:
             if old_data_dir is None:
                 os.environ.pop("DATA_DIR", None)
