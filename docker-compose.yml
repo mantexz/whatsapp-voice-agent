@@ -1,0 +1,72 @@
+# voice-shop-agent Docker Compose (4 vCPU VPS, CPU-only, HTTPS proxy + WebRTC)
+#
+# Before running:
+#   1. Copy .env.example to .env and fill in your real keys.
+#   2. Set DOMAIN in .env (e.g. voice.example.com) for automatic Caddy HTTPS.
+#   3. Open firewall ports:
+#        - 80/tcp, 443/tcp (Meta webhook HTTPS + ACME certificate)
+#        - 50000-50050/udp (optional fixed range if using TURN/direct media;
+#          aiortc allocates ephemeral UDP ports unless behind TURN).
+#
+# STUN / TURN guidance for WebRTC:
+#   - Default uses public STUN (`stun:stun.l.google.com:19302`), which works on
+#     most VPS servers with a public IPv4 address.
+#   - If your VPS is behind symmetric NAT or strict corporate firewalls where
+#     calls connect but have no audio, deploy a TURN relay (e.g. coturn) or a
+#     managed TURN service and set TURN_URL, TURN_USERNAME, TURN_CREDENTIAL in .env.
+
+services:
+  voice-agent:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: voice-shop-agent
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      OMP_NUM_THREADS: "4"
+      MKL_NUM_THREADS: "4"
+      MODELS_DIR: /app/models
+      DATA_DIR: /app/data
+      ACTIVE_PERSONA: ${ACTIVE_PERSONA:-personas/active_persona.yaml}
+      MAX_CONCURRENT_CALLS: ${MAX_CONCURRENT_CALLS:-1}
+    # Enforce 4 vCPU budget matching the host VPS tuning.
+    cpus: "4.0"
+    mem_limit: "4g"
+    # Host networking gives aiortc direct access to the VPS public IP and UDP
+    # ephemeral ports for WebRTC media (recommended on Linux VPS).
+    # On Docker Desktop (Windows/macOS), comment out network_mode and use `ports:`.
+    network_mode: host
+    # NOTE: Bind-mounting ./models shadows models baked into the image if ./models
+    # is empty on the host. Run `python download_models.py` on the host once, or
+    # copy them out of the image (see README.md).
+    volumes:
+      - ./models:/app/models
+      - ./personas:/app/personas
+      - ./data:/app/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 60s
+      retries: 3
+
+  # HTTPS reverse proxy (required by Meta for /whatsapp webhooks).
+  caddy:
+    image: caddy:2.8-alpine
+    container_name: voice-shop-caddy
+    restart: unless-stopped
+    network_mode: host
+    depends_on:
+      - voice-agent
+    environment:
+      DOMAIN: ${DOMAIN:-localhost}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:

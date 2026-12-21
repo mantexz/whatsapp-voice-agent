@@ -1,0 +1,29 @@
+                    GNU GENERAL PUBLIC LICENSE
+                       Version 3, 29 June 2007
+
+ Copyright (C) 2007 Free Software Foundation, Inc. <https://fsf.org/>
+ Everyone is permitted to copy and distribute verbatim copies
+ of this license document, but changing it is not allowed.
+
+                            Preamble
+
+  This project, voice-shop-agent, is licensed under the GNU General Public
+License, version 3 or (at your option) any later version (GPL-3.0-or-later),
+because it depends on Piper (OHF-Voice/piper1-gpl), which is licensed under
+GPL-3.0.
+
+  The GNU General Public License is a free, copyleft license for
+software and other kinds of works.
+
+  For the full official text of the GNU General Public License Version 3,
+see <https://www.gnu.org/licenses/gpl-3.0.txt>.
+
+  In brief, you may copy, distribute, and modify this software under the
+terms of GPL-3.0-or-later, provided that:
+  1. You keep this copyright and licence notice intact.
+  2. Any distributed derivative work or binary incorporating this software is
+     also licensed under GPL-3.0-or-later with corresponding source available.
+  3. There is NO WARRANTY, to the extent permitted by applicable law.
+
+  Third-party software and voice dataset licences/attributions are listed in
+THIRD_PARTY_LICENSES.md.

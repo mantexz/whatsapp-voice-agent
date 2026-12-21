@@ -1,168 +1,205 @@
 # voice-shop-agent
 
-An open-source AI voice agent that answers WhatsApp voice calls and takes orders for any business. It runs on a CPU-only server.
+Open-source, CPU-only real-time AI voice agent that answers **WhatsApp voice calls**, takes orders, confirms items and totals using deterministic Python math, asks for the caller's name and address, and saves confirmed orders to `data/orders.jsonl`.
 
-> **Status:** this README describes the planned project. Check every command against the code once it is built, then remove this note.
+Nothing about any specific business, town, country, or currency is hard-coded in Python. Each shop runs its own copy with its own `.env` keys and edits **one YAML file** to change business name, agent name, gender, personality, voice, scripts, menu, and delivery rules.
 
-## Read this first
+> **Licence:** `GPL-3.0-or-later` (required because it depends on Piper / `piper1-gpl`, which is GPL-3.0). See [LICENSE](LICENSE) and [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for third-party licences and voice dataset attributions (including the **CC BY 4.0** attribution for `en_GB-cori-medium`).
 
-- **WhatsApp eligibility:** Meta requires a daily messaging limit of at least 2,000 unique recipients for calling on a real number. Test numbers bypass this.
-- **Number:** it must be on the WhatsApp Cloud API, not in use on the WhatsApp or WhatsApp Business app.
-- **Calls only:** typed chat orders are not handled.
-- **Tell callers** they are speaking to an AI.
+---
 
-## What it does
+## Stack & Architecture
 
-1. Answers a WhatsApp voice call and greets the caller.
-2. Takes the order from your menu.
-3. Reads back the items and total.
-4. Asks for name and address.
-5. Saves the confirmed order to `data/orders.jsonl`.
+- **Transport:** Pipecat `WhatsAppClient` + `SmallWebRTCTransport` (direct to Meta WhatsApp Business Cloud API Calling — no LiveKit)
+- **VAD:** Silero VAD inside Pipecat (`min_volume=0.6`, `stop_secs=0.4`)
+- **STT:** Faster-Whisper `base` local, CPU `int8`, `cpu_threads=4`, `beam_size=2`, `vad_filter=True`
+- **LLM:** Groq API `openai/gpt-oss-20b` (`temperature=0.2`, `reasoning_effort="low"`, `include_reasoning=False`, `max_completion_tokens=300`)
+- **TTS:** Piper local (`piper-tts` / `OHF-Voice/piper1-gpl`), CPU ONNX
+- **Pipeline:** `transport.input() -> STT -> user context aggregator -> LLM -> TTS -> transport.output() -> assistant context aggregator` (interruptions enabled)
+- **Target latency (end of speech to first audio):** `1.2 – 1.9 s` (every turn logs STT, LLM, TTS, and end-to-end timings)
+- **Startup preloading:** Persona, Whisper weights, and Piper voice load **once at startup**, never per call or per turn.
+- **Concurrency:** `MAX_CONCURRENT_CALLS=1` by default; extra calls are rejected via the WhatsApp Calling API before answering.
 
-## How it works
+---
 
-`WhatsApp call → Silero VAD → Faster-Whisper → Groq LLM → Piper → caller`
+## Owner Duties & Legal Checklist
 
-| Part | Tool | Runs |
+Every business owner running their own copy is responsible for:
+1. **Your own accounts & keys:** Use your own Meta WhatsApp Business account, Groq API key, domain, and server. Never share keys or commit `.env`.
+2. **AI disclosure:** Clearly inform callers (in your greeting script or business profile) that they are speaking to an AI assistant if required in your region.
+3. **Data protection:** `data/orders.jsonl` and `data/callbacks.jsonl` store caller phone numbers, names, and delivery addresses. Secure your server, restrict access, back up/delete records according to local privacy law, and never expose `data/` publicly.
+4. **Voice attribution:** If you use the default Rani voice (`en_GB-cori-medium`), retain the CC BY 4.0 attribution for Hi-Fi TTS reader 92 (Cori Samuel) listed in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+
+---
+
+## 1. Run Locally (Python 3.11, CPU-only)
+
+1. **System prerequisites:**
+   - Python **3.11** (tested dependencies also support 3.11–3.14; 3.11 is the Docker target)
+   - `ffmpeg` and `espeak-ng` installed on your PATH
+2. **Install dependencies:**
+   ```bash
+   python3.11 -m venv .venv
+   # Linux/macOS:
+   source .venv/bin/activate
+   # Windows PowerShell:
+   .venv\Scripts\Activate.ps1
+
+   pip install --upgrade pip
+   pip install -r requirements.txt
+   ```
+3. **Download local models (Whisper base + all 3 Piper voices + MODEL_CARD checks):**
+   ```bash
+   python download_models.py
+   ```
+   This downloads to `models/whisper/base` and `models/piper/` and automatically verifies no voice is based on `lessac` or `ryan`.
+4. **Configure environment:**
+   ```bash
+   cp .env.example .env
+   ```
+   Fill in `GROQ_API_KEY` (and Meta credentials when ready for WhatsApp).
+5. **Run component tests:**
+   ```bash
+   python test.py
+   ```
+6. **Optional — talk to your agent in a browser (no WhatsApp account needed):**
+   ```bash
+   python test.py --browser
+   ```
+   Open `http://127.0.0.1:8000/browser`, click **Start Call**, and speak into your microphone.
+7. **Run the webhook server:**
+   ```bash
+   python server.py
+   ```
+   Check health at `http://127.0.0.1:8000/health`.
+
+---
+
+## 2. Run with Docker (4 vCPU VPS)
+
+1. Copy `.env.example` to `.env` and fill in your keys plus `DOMAIN=voice.yourdomain.com`.
+2. Download models onto the host once so the `./models:/app/models` bind mount is populated:
+   ```bash
+   python download_models.py
+   ```
+   *(Alternatively, remove the `./models:/app/models` bind mount in `docker-compose.yml` to use the models baked directly into the image.)*
+3. Build and start both `voice-agent` and the Caddy HTTPS reverse proxy:
+   ```bash
+   docker compose up -d --build
+   ```
+4. Check status and logs:
+   ```bash
+   docker compose ps
+   docker compose logs -f voice-agent
+   ```
+5. Verify health:
+   ```bash
+   curl https://voice.yourdomain.com/health
+   ```
+
+### WebRTC Networking & STUN/TURN Guidance
+
+- **Firewall:** Allow `80/tcp` and `443/tcp` (HTTPS webhook + Caddy ACME certs). `network_mode: host` on Linux gives `aiortc` direct access to the VPS public IP and ephemeral UDP ports for WebRTC media.
+- **STUN (default):** `STUN_URL=stun:stun.l.google.com:19302` works for most public-IP VPS hosts.
+- **TURN (strict NAT / no audio):** If calls connect but you hear silence, run `coturn` or a managed TURN relay and set `TURN_URL`, `TURN_USERNAME`, and `TURN_CREDENTIAL` in `.env`.
+
+---
+
+## 3. Switch Persona (Rani → Kasun in 2 Steps)
+
+No Python edits required!
+
+1. **Copy the Kasun YAML over `active_persona.yaml`:**
+   ```bash
+   # Linux/macOS:
+   cp personas/kasun_funny_male.yaml personas/active_persona.yaml
+   # Windows PowerShell:
+   Copy-Item personas/kasun_funny_male.yaml personas/active_persona.yaml
+   ```
+2. **Restart the server:**
+   ```bash
+   # Local: stop and run `python server.py`
+   # Docker:
+   docker compose restart voice-agent
+   ```
+
+Kasun's voice (`en_US-joe-medium`), greeting, humour, and speaking style take effect immediately on the next call.
+
+---
+
+## 4. Test With a Real WhatsApp Call (Meta Test Number First)
+
+1. **Create a Meta App:** Go to [Meta for Developers](https://developers.facebook.com/), create a **Business** app, and add the **WhatsApp** product.
+2. **Copy credentials into `.env`:**
+   - `WHATSAPP_TOKEN` (use a System User permanent token for production; temporary token works for quick tests)
+   - `WHATSAPP_PHONE_NUMBER_ID` (from WhatsApp → API Setup, start with Meta's **test number**)
+   - `WHATSAPP_APP_SECRET` (from App Settings → Basic)
+   - `WHATSAPP_WEBHOOK_VERIFICATION_TOKEN` (any random secret string you choose)
+3. **Expose HTTPS webhook:**
+   - On a VPS: use the included Caddy proxy (`https://voice.yourdomain.com/whatsapp`).
+   - Locally: run a tunnel such as `ngrok http 8000` and copy the `https://...` URL.
+4. **Configure Webhook in Meta Dashboard:**
+   - Callback URL: `https://<your-domain-or-ngrok>/whatsapp`
+   - Verify token: exact value of `WHATSAPP_WEBHOOK_VERIFICATION_TOKEN`
+   - Subscribe to the **`calls`** webhook field (and enable **Calling** on your WhatsApp Business phone number settings).
+5. **Place a test call:** Call the Meta test number from an authorized test phone number on WhatsApp.
+6. **Verify end-to-end:**
+   - Confirm the greeting plays immediately without waiting for the LLM.
+   - Order an item (e.g., *"two Chicken Fried Rice within town"*), verify the agent reads back the Python-computed total (`3700 LKR`), give your name and address, and say **yes**.
+   - Check `data/orders.jsonl` for the saved record and inspect logs for per-turn `STT`, `LLM`, `TTS`, and end-to-end latency.
+   - Call a second time while one call is active to confirm `MAX_CONCURRENT_CALLS=1` rejects the extra call.
+
+---
+
+## Configuration Reference
+
+### Environment Variables (`.env`)
+
+| Variable | Default | Purpose |
 | --- | --- | --- |
-| Pipeline and WhatsApp connection | Pipecat | Your server |
-| Speech to text | Faster-Whisper `base`, int8 | Your server |
-| Language model | Groq `openai/gpt-oss-20b` | Groq API |
-| Text to speech | Piper | Your server |
+| `GROQ_API_KEY` | *(required)* | Groq API key for `openai/gpt-oss-20b` |
+| `GROQ_MODEL` | `openai/gpt-oss-20b` | Groq chat model ID |
+| `WHATSAPP_TOKEN` | *(required for WA)* | Meta WhatsApp Cloud API access token |
+| `WHATSAPP_PHONE_NUMBER_ID` | *(required for WA)* | Meta business phone number ID |
+| `WHATSAPP_APP_SECRET` | *(required for WA)* | Used to verify `X-Hub-Signature-256` webhooks |
+| `WHATSAPP_WEBHOOK_VERIFICATION_TOKEN` | *(required for WA)* | Token matched on `GET /whatsapp` |
+| `OWNER_PHONE` | *(blank)* | Optional owner WhatsApp number for order alerts |
+| `WHATSAPP_OWNER_TEMPLATE_NAME` | *(blank)* | Approved Meta template name for alerts outside the 24h window |
+| `ACTIVE_PERSONA` | `personas/active_persona.yaml` | Path to active YAML persona |
+| `MAX_CONCURRENT_CALLS` | `1` | Max simultaneous calls (extras rejected via WA API) |
+| `OMP_NUM_THREADS` / `MKL_NUM_THREADS` | `4` | CPU thread cap for CTranslate2 / ONNX Runtime |
+| `STUN_URL` / `TURN_*` | Google STUN | ICE servers for WebRTC media |
+| `ENABLE_BROWSER_MODE` | `false` | Expose `/browser` and `/api/offer` for local testing |
 
-Python calculates all totals. The language model never does the arithmetic.
+### Persona YAML Schema (`personas/*.yaml`)
 
-## Requirements
+Every file **must** define all fields (validated strictly at startup):
+- Identity: `persona_id`, `name`, `gender`, `age`, `role`
+- Business: `business_name`, `business_type`, `location`, `currency`
+- `personality`: `tone`, `speaking_style`, `humour`, `energy`, `formality`, `empathy`
+- `voice`: `engine` (`piper`), `model`, `speed`, `pitch` (must be `1.0`; Piper has no pitch control and logs a warning otherwise)
+- `language`: `primary`, `stt_code`, `greeting_language`, `examples` (exactly 3 sentences)
+- `behaviour`: `max_reply_words`, `always_confirm_order`, `never_invent_prices`, `if_unclear`, `if_angry_customer`, `if_out_of_menu`, `upsell`
+- `scripts`: `greeting`, `order_confirm_template`, `ask_name_address`, `closing`, `human_transfer` (supports `{name}` and `{business_name}`)
+- `menu`: list of `{name, price, aliases?}`
+- `delivery`: `free_area`, `extra_area`, `extra_fee`, `free_area_minutes`
 
-- 4 vCPU, 8 GB RAM, 20 GB SSD, Ubuntu 22.04
-- Python 3.11, or Docker with Docker Compose
-- A domain with HTTPS
-- Your own Meta developer and Groq accounts
+---
 
-## Setup
+## Costs, Limits & 4-vCPU Checklist
 
-### 1. Get the code
+### Estimated Running Costs (~1 hour of calls/day, 1 concurrent call)
+- **STT (Faster-Whisper base) & TTS (Piper):** **$0** (runs locally on CPU)
+- **LLM (Groq `openai/gpt-oss-20b`):** Very low / free-tier eligible for light usage (check current Groq pricing & rate limits)
+- **VPS (4 vCPU, 4 GB RAM, CPU-only):** Typical budget cloud VPS
+- **Meta WhatsApp Calling:** Check current Meta Cloud API Calling & template pricing for your country; free-form owner alerts only succeed inside Meta's 24-hour customer service window (otherwise an approved template is logged/required).
 
-```bash
-git clone <your-repository-url>
-cd voice-shop-agent
-cp .env.example .env
-```
-
-### 2. Fill in `.env`
-
-| Variable | What it is |
-| --- | --- |
-| `GROQ_API_KEY` | Key from the Groq console |
-| `WHATSAPP_TOKEN` | Meta access token |
-| `WHATSAPP_PHONE_NUMBER_ID` | ID of your WhatsApp number |
-| `WHATSAPP_APP_SECRET` | Meta app secret, used to check webhooks |
-| `WHATSAPP_WEBHOOK_VERIFICATION_TOKEN` | A random string you choose |
-| `OWNER_PHONE` | Where order notices go |
-| `ACTIVE_PERSONA` | Default `personas/active_persona.yaml` |
-| `MAX_CONCURRENT_CALLS` | Default `1` |
-| `OMP_NUM_THREADS`, `MKL_NUM_THREADS` | `4` |
-
-Never commit `.env`.
-
-### 3a. Run locally
-
-```bash
-sudo apt install ffmpeg espeak-ng
-python3.11 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-python download_models.py
-python test.py
-uvicorn server:app --host 0.0.0.0 --port 8000
-```
-
-### 3b. Or run with Docker
-
-```bash
-docker compose up -d --build
-docker compose logs -f voice-agent
-```
-
-## Test without WhatsApp
-
-```bash
-python test.py --browser
-```
-
-Open the address it prints and talk to the agent through your microphone.
-
-## Connect WhatsApp
-
-1. Create an app at developers.facebook.com and add the WhatsApp product.
-2. Copy the access token, phone number ID and app secret into `.env`.
-3. Set the webhook URL to `https://your-domain/whatsapp`, with your verification token.
-4. Subscribe to the `calls` webhook field.
-5. Enable calling on the phone number.
-6. Call the test number from an allowed phone.
-
-## Configure your business
-
-Edit `personas/active_persona.yaml`, then restart. No code changes are needed.
-
-| Section | Fields |
-| --- | --- |
-| Identity | `persona_id`, `name`, `gender`, `age`, `role` |
-| Business | `business_name`, `business_type`, `location`, `currency` |
-| `personality` | `tone`, `speaking_style`, `humour`, `energy`, `formality`, `empathy` |
-| `voice` | `engine`, `model`, `speed`, `pitch` |
-| `language` | `primary`, `stt_code`, `greeting_language`, `examples` |
-| `behaviour` | Reply length, confirmation, unclear speech, angry callers, upselling |
-| `scripts` | `greeting`, `order_confirm_template`, `ask_name_address`, `closing`, `human_transfer` |
-| `menu` | `name`, `price`, optional `aliases` |
-| `delivery` | `free_area`, `extra_area`, `extra_fee`, `free_area_minutes` |
-
-`pitch` must stay at `1.0`, because Piper has no pitch control.
-
-### Switch persona
-
-```bash
-cp personas/kasun_funny_male.yaml personas/active_persona.yaml
-docker compose restart voice-agent
-```
-
-The examples are Rani (friendly), Kasun (funny) and Nimal (professional). Their business, menu and prices are fictional.
-
-## Performance
-
-The target is 1.2 to 1.9 seconds from the end of speech to the first reply audio. This is not yet measured. Check the per-turn timings in the logs.
-
-- [ ] Whisper `base`, `int8`, 4 threads, beam size 2
-- [ ] Models loaded once at startup
-- [ ] One concurrent call
-- [ ] No GPU libraries installed
-
-## Limits and costs
-
-- Groq's free plan for this model has been listed as 30 requests and 8K tokens per minute, with 1K requests and 200K tokens per day. Check your account's current limits.
-- Speech to text and text to speech have no per-use fee.
-- You pay for your server, domain and any paid Groq or Meta usage.
-
-## Troubleshooting
-
-| Problem | Check |
-| --- | --- |
-| Webhook verification fails | HTTPS works and the verification token matches |
-| Calls don't arrive | `calls` is subscribed and calling is enabled |
-| Call connects but is silent | Server firewall and STUN/TURN settings |
-| `429` errors | You have reached a Groq limit |
-| Words are misheard | Test with real callers. Accents and mixed languages may transcribe poorly |
-
-## Privacy
-
-Orders contain names, phone numbers and addresses. Restrict access to `data/`, delete records you no longer need, and follow your local data protection law.
-
-## Voices and licences
-
-The project is released under GPL-3.0-or-later, because Piper's engine uses that licence.
-
-Voice models have their own licences. The defaults are `en_GB-cori-medium`, `en_US-joe-medium` and `en_US-norman-medium`. Check each `MODEL_CARD` and Piper's [commercial use list](https://github.com/OHF-Voice/piper1-gpl/blob/main/docs/COMMERCIAL_USE.md), and give credit where required. Do not assume any other voice is allowed for business use.
-
-## Contributing
-
-Open an issue before large changes. Run `python test.py` before sending a pull request. Never include secrets or customer data. See `CONTRIBUTING.md`.
+### 4-vCPU Checklist
+- [x] `OMP_NUM_THREADS=4` and `MKL_NUM_THREADS=4` set before ML imports
+- [x] Faster-Whisper `base`, `compute_type="int8"`, `device="cpu"`, `cpu_threads=4`, `beam_size=2`, `vad_filter=True`
+- [x] Piper `use_cuda=False`, ONNX voice loaded once at startup
+- [x] Silero VAD inside Pipecat: `min_volume=0.6`, `stop_secs=0.4`
+- [x] `uvicorn --workers 1` so models and `MAX_CONCURRENT_CALLS` live in one process
+- [x] No GPU/CUDA/torch dependencies installed
+- [x] Groq `429` and timeout handling apologises by voice and logs `data/callbacks.jsonl`
+- [x] Secrets and full phone numbers are never logged

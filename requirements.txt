@@ -1,0 +1,27 @@
+# voice-shop-agent dependencies (pinned to exact versions verified Dec 2026)
+# Target runtime: Python 3.11, CPU-only (NO GPU / CUDA / torch packages).
+# Install Piper's GPL-3.0 engine via pipecat-ai[piper]; see LICENSE and THIRD_PARTY_LICENSES.md.
+
+# Core Pipecat framework with ONLY the needed extras (not [all]):
+#   webrtc  -> SmallWebRTCTransport (aiortc) + WhatsAppClient media bridge
+#   silero  -> Silero VAD inside Pipecat (uses CPU onnxruntime)
+#   whisper -> Faster-Whisper local STT
+#   groq    -> Groq API LLM service
+#   piper   -> Piper local TTS service
+pipecat-ai[webrtc,silero,whisper,groq,piper]==1.17.0
+
+# Explicit pins for core ML & runtime stack (CPU-only builds)
+faster-whisper==1.2.1
+piper-tts==1.9.2
+onnxruntime==1.32.0
+groq==1.7.0
+
+# Web server & HTTP
+fastapi==0.168.2
+uvicorn==0.55.0
+aiohttp==3.14.5
+requests==2.32.5
+
+# Configuration
+python-dotenv==1.2.4
+PyYAML==6.0.4

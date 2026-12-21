@@ -1,0 +1,5 @@
+# Automatic HTTPS reverse proxy for Meta WhatsApp webhooks.
+# Set DOMAIN=voice.yourdomain.com in .env before starting docker compose.
+{$DOMAIN:localhost} {
+    reverse_proxy 127.0.0.1:8000
+}

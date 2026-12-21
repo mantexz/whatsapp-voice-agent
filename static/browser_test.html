@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>voice-shop-agent — Local Browser Test</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 600px; margin: 40px auto; padding: 0 20px; line-height: 1.5; }
+    button { padding: 10px 18px; font-size: 1rem; margin-right: 8px; cursor: pointer; }
+    #status { margin-top: 16px; padding: 10px; background: #f3f4f6; border-radius: 6px; font-family: monospace; }
+  </style>
+</head>
+<body>
+  <h1>voice-shop-agent Browser Call Test</h1>
+  <p>Test your active persona locally with your microphone and speakers — no WhatsApp account needed.</p>
+  <button id="startBtn">Start Call</button>
+  <button id="stopBtn" disabled>Hang Up</button>
+  <audio id="remoteAudio" autoplay playsinline></audio>
+  <div id="status">Status: idle</div>
+
+  <script>
+    const statusEl = document.getElementById("status");
+    const startBtn = document.getElementById("startBtn");
+    const stopBtn = document.getElementById("stopBtn");
+    const remoteAudio = document.getElementById("remoteAudio");
+    let pc = null;
+    let localStream = null;
+
+    function setStatus(msg) {
+      statusEl.textContent = "Status: " + msg;
+    }
+
+    startBtn.onclick = async () => {
+      try {
+        startBtn.disabled = true;
+        setStatus("requesting microphone...");
+        localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+        pc = new RTCPeerConnection({ iceServers: [{ urls: "stun:stun.l.google.com:19302" }] });
+
+        pc.ontrack = (event) => {
+          remoteAudio.srcObject = event.streams[0];
+          setStatus("connected — speaking with voice agent");
+        };
+        pc.onconnectionstatechange = () => {
+          setStatus("connection " + pc.connectionState);
+        };
+
+        localStream.getTracks().forEach((track) => pc.addTrack(track, localStream));
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+
+        const resp = await fetch("/api/offer", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sdp: pc.localDescription.sdp, type: pc.localDescription.type }),
+        });
+        if (!resp.ok) throw new Error("Offer failed: HTTP " + resp.status);
+        const answer = await resp.json();
+        await pc.setRemoteDescription(new RTCSessionDescription(answer));
+        stopBtn.disabled = false;
+      } catch (err) {
+        setStatus("error: " + err.message);
+        startBtn.disabled = false;
+      }
+    };
+
+    stopBtn.onclick = () => {
+      if (pc) { pc.close(); pc = null; }
+      if (localStream) { localStream.getTracks().forEach((t) => t.stop()); localStream = null; }
+      stopBtn.disabled = true;
+      startBtn.disabled = false;
+      setStatus("disconnected");
+    };
+  </script>
+</body>
+</html>
